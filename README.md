@@ -71,7 +71,38 @@ See the [complete feature and architecture reference](docs/ARCHITECTURE.md).
 
 ## Setup
 
-### Prerequisites
+Three ways to run it. Pick one:
+
+| | Native | Docker STDIO | Self-hosted server |
+|---|---|---|---|
+| For | One person, one machine | One person, Docker preferred | A team / company |
+| Needs | Nothing but the binary | Docker | Docker Compose, HTTPS |
+| Auth | Your own BookStack API token | Your own BookStack API token | OAuth per user |
+| Semantic search | No | No | Yes |
+
+### Quick Start — Native (STDIO)
+
+1. Download `bsmcp-server-<version>-<platform>` (`.tar.gz`, or `.zip` on Windows) and its `.sha256` from [Releases](https://github.com/drbelt27/bookstack-mcp/releases), and check it with `sha256sum -c`. (`--stdio` is available from the first release after 0.15.0.)
+2. Create a BookStack API token (**My Account > Access & Security > API Tokens**).
+3. Register it with your MCP client, for example Claude Code:
+
+```bash
+claude mcp add bookstack   -e BSMCP_BOOKSTACK_URL=https://bookstack.example.com   -e BSMCP_BOOKSTACK_TOKEN_ID=your-token-id   -e BSMCP_BOOKSTACK_TOKEN_SECRET=your-token-secret   -- /path/to/bsmcp-server --stdio
+```
+
+No database, port, encryption key or Docker. Every call runs with your own BookStack permissions. Semantic search and the `directory` and `prepare_upload` tools are not available in this mode. Other clients: see [Connecting](docs/INSTALLATION.md#connecting).
+
+### Quick Start — Docker STDIO
+
+```bash
+docker run --rm -i   -e BSMCP_BOOKSTACK_URL -e BSMCP_BOOKSTACK_TOKEN_ID -e BSMCP_BOOKSTACK_TOKEN_SECRET   ghcr.io/drbelt27/bsmcp-server:<version> --stdio
+```
+
+Use `-i` and never `-t` (a TTY corrupts the protocol stream). Same image as the server; needs a release that includes `--stdio`.
+
+### Quick Start — Self-hosted Server
+
+Prerequisites for the self-hosted server:
 
 - A BookStack instance with API access enabled
 - A BookStack API token (created in your BookStack user profile under "API Tokens")

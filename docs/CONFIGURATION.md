@@ -18,6 +18,7 @@
 | `BSMCP_DATABASE_URL` | If postgres | - | PostgreSQL connection string |
 | `BSMCP_DB_PATH` | No | `/data/bookstack-mcp.db` | SQLite database path |
 | `BSMCP_PUBLIC_DOMAIN` | No | - | Public domain for OAuth redirects (e.g. `mcp.example.com`) |
+| `BSMCP_ALLOWED_ORIGINS` | No | - | Extra browser `Origin` values accepted on `/mcp` and `/mcp/sse` (comma-separated, e.g. `https://app.example.com`). The public domain and loopback are always allowed; the check is skipped when `BSMCP_PUBLIC_DOMAIN` is unset. |
 | `BSMCP_INTERNAL_DOMAIN` | No | - | Internal/Docker-network domain |
 | `BSMCP_HOST` | No | `0.0.0.0` | Bind address |
 | `BSMCP_PORT` | No | `8080` | Bind port |
