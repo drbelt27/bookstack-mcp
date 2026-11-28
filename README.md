@@ -13,6 +13,7 @@ Connect your self-hosted [BookStack](https://www.bookstackapp.com/) knowledge ba
 [![GitHub stars](https://img.shields.io/github/stars/drbelt27/bookstack-mcp?style=flat)](https://github.com/drbelt27/bookstack-mcp/stargazers)
 [![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](#setup)
 [![MCP](https://img.shields.io/badge/Protocol-MCP-555555)](https://modelcontextprotocol.io/)
+[![drbelt27/bookstack-mcp MCP server](https://glama.ai/mcp/servers/drbelt27/bookstack-mcp/badges/score.svg)](https://glama.ai/mcp/servers/drbelt27/bookstack-mcp)
 
 **[Quick start](#setup) · [Documentation](#documentation) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/drbelt27/bookstack-mcp/releases) · [Report an issue](https://github.com/drbelt27/bookstack-mcp/issues)**
 
