@@ -210,6 +210,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -217,6 +219,7 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
             archive: tar.gz
+            smoke: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04
             archive: tar.gz
@@ -232,9 +235,11 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-14
             archive: tar.gz
+            smoke: true
           - target: x86_64-pc-windows-msvc
             runner: windows-2022
             archive: zip
+            smoke: true
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -268,6 +273,16 @@ jobs:
       - name: Build server binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p bsmcp-server
 
+      # Run the freshly built binary (native runners only; cross-built
+      # aarch64-linux and x86_64-apple are not executable on their runner).
+      - name: Smoke test --stdio
+        if: matrix.smoke == true
+        shell: bash
+        run: |
+          BIN=target/${{ matrix.target }}/release/bsmcp-server
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          scripts/smoke-stdio.sh "$BIN" --stdio
+
       - name: Package archive (tar.gz)
         if: matrix.archive == 'tar.gz'
         run: |
@@ -290,8 +305,22 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "$stage.zip"
           "ARCHIVE=$stage.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: SHA-256 checksum
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null; then sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"; fi
+          cat "$ARCHIVE.sha256"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+
       - name: Attach archive to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: ${{ env.ARCHIVE }}
+          files: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
