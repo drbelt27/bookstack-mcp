@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.drbelt27/bookstack-mcp",
+  "description": "Search, read and edit your self-hosted BookStack with your own permissions.",
+  "repository": {
+    "url": "https://github.com/drbelt27/bookstack-mcp",
+    "source": "github"
+  },
+  "version": "0.16.0",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/drbelt27/bsmcp-server:0.16.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "BSMCP_BOOKSTACK_URL",
+          "description": "Base URL of your BookStack instance, e.g. https://bookstack.example.com",
+          "isRequired": true
+        },
+        {
+          "name": "BSMCP_BOOKSTACK_TOKEN_ID",
+          "description": "BookStack API token ID of your own user",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "BSMCP_BOOKSTACK_TOKEN_SECRET",
+          "description": "BookStack API token secret of your own user",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
