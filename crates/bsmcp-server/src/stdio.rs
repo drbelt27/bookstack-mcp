@@ -37,7 +37,6 @@ fn build_ctx(url: &str, token_id: &str, token_secret: &str) -> Ctx {
         .build()
         .expect("Failed to build HTTP client");
     let public = env_trim("BSMCP_BOOKSTACK_PUBLIC_URL");
-    let cfg = BackendConfig::new(BackendKind::BookStack, url, Some(&public));
     let configured = if url.is_empty() {
         Some("BSMCP_BOOKSTACK_URL is not set")
     } else if token_id.is_empty() || token_secret.is_empty() {
@@ -45,6 +44,11 @@ fn build_ctx(url: &str, token_id: &str, token_secret: &str) -> Ctx {
     } else {
         None
     };
+    // Unconfigured: an empty API URL makes every backend call fail locally, so
+    // `initialize` (which builds instructions from the backend) never sends an
+    // empty-credential request to BookStack.
+    let api_url = if configured.is_some() { "" } else { url };
+    let cfg = BackendConfig::new(BackendKind::BookStack, api_url, Some(&public));
     Ctx {
         client: cfg.client(token_id, token_secret, http),
         configured,
