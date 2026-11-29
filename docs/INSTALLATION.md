@@ -132,6 +132,74 @@ Add to your MCP server configuration:
 
 The token ID and secret come from your BookStack API token (created under **My Account > Access & Security > API Tokens**).
 
+### Local STDIO (single user, no server)
+
+Run `bsmcp-server --stdio` as a child process of the client. Required environment: `BSMCP_BOOKSTACK_URL`, `BSMCP_BOOKSTACK_TOKEN_ID`, `BSMCP_BOOKSTACK_TOKEN_SECRET` (your own token; these are unrelated to the embedder's `BSMCP_EMBED_TOKEN_*`). Pass them through the client's `env` setting, never on the command line. Without them, `tools/list` still works but every tool call returns a "Not configured" error.
+
+**Claude Code** (verified: `claude mcp list` shows Connected):
+
+```bash
+claude mcp add bookstack -e BSMCP_BOOKSTACK_URL=https://bookstack.example.com   -e BSMCP_BOOKSTACK_TOKEN_ID=... -e BSMCP_BOOKSTACK_TOKEN_SECRET=... -- /path/to/bsmcp-server --stdio
+```
+
+The configs below follow each client's documented format but were **not tested** here.
+
+**Claude Desktop** (`claude_desktop_config.json`) and **Cursor** (`~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "bookstack": {
+      "command": "/path/to/bsmcp-server",
+      "args": ["--stdio"],
+      "env": {
+        "BSMCP_BOOKSTACK_URL": "https://bookstack.example.com",
+        "BSMCP_BOOKSTACK_TOKEN_ID": "...",
+        "BSMCP_BOOKSTACK_TOKEN_SECRET": "..."
+      }
+    }
+  }
+}
+```
+
+**VS Code** (`.vscode/mcp.json`; secrets are prompted, not stored):
+
+```json
+{
+  "inputs": [
+    { "id": "bs-id", "type": "promptString", "description": "BookStack token ID", "password": true },
+    { "id": "bs-secret", "type": "promptString", "description": "BookStack token secret", "password": true }
+  ],
+  "servers": {
+    "bookstack": {
+      "type": "stdio",
+      "command": "/path/to/bsmcp-server",
+      "args": ["--stdio"],
+      "env": {
+        "BSMCP_BOOKSTACK_URL": "https://bookstack.example.com",
+        "BSMCP_BOOKSTACK_TOKEN_ID": "${input:bs-id}",
+        "BSMCP_BOOKSTACK_TOKEN_SECRET": "${input:bs-secret}"
+      }
+    }
+  }
+}
+```
+
+**Docker instead of a binary:** use `"command": "docker"` and `"args": ["run","--rm","-i","-e","BSMCP_BOOKSTACK_URL","-e","BSMCP_BOOKSTACK_TOKEN_ID","-e","BSMCP_BOOKSTACK_TOKEN_SECRET","ghcr.io/drbelt27/bsmcp-server:<version>","--stdio"]` with the same `env`.
+
+**ChatGPT** and other remote-only clients need the self-hosted server over HTTPS (`https://your-host/mcp`, OAuth). Not tested here.
+
+### Streamable HTTP
+
+`/mcp` is the Streamable HTTP endpoint (same behaviour as `/mcp/sse`, which stays for existing clients). Browser requests with an unknown `Origin` get 403: set `BSMCP_PUBLIC_DOMAIN`, and add other origins with `BSMCP_ALLOWED_ORIGINS` (comma-separated). An unsupported `MCP-Protocol-Version` header gets 400.
+
+### Verifying a download
+
+```bash
+sha256sum -c bsmcp-server-<version>-<platform>.tar.gz.sha256
+gh attestation verify bsmcp-server-<version>-<platform>.tar.gz --repo drbelt27/bookstack-mcp
+scripts/smoke-stdio.sh ./bsmcp-server --stdio
+```
 
 ## Diagnostics
 
