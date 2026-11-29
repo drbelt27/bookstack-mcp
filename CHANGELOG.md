@@ -4,9 +4,16 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
+## 0.16.0 — 2026-11-29
+
+Multi-transport: native STDIO, Streamable HTTP, simpler distribution. Existing installations need no configuration change.
+
+- Add `bsmcp-server --stdio`: MCP over stdin/stdout for a single local user, no Docker, database, HTTP port or encryption key. Credentials come from `BSMCP_BOOKSTACK_URL`, `BSMCP_BOOKSTACK_TOKEN_ID` and `BSMCP_BOOKSTACK_TOKEN_SECRET` (never argv; no fallback to the embedder token). Every call runs with the user's own BookStack permissions. `tools/list` works without credentials and hides `directory` and `prepare_upload`; `tools/call` is refused until configured; semantic search is off. stdout carries protocol messages only, logs go to stderr (PRs [#29](https://github.com/drbelt27/bookstack-mcp/pull/29), [#35](https://github.com/drbelt27/bookstack-mcp/pull/35)).
+- Add the `/mcp` Streamable HTTP endpoint (`/mcp/sse` is unchanged). `initialize` now negotiates 2025-11-25, 2025-06-18, 2025-03-26 or 2024-11-05; an unsupported `MCP-Protocol-Version` header gets 400; a browser `Origin` that is not the public domain, loopback or listed in `BSMCP_ALLOWED_ORIGINS` gets 403 (check active once `BSMCP_PUBLIC_DOMAIN` or `BSMCP_INTERNAL_DOMAIN` is set). Add `ping` (PR [#30](https://github.com/drbelt27/bookstack-mcp/pull/30)).
+- `docker run -i IMAGE --stdio` works on the existing server image. Release archives get a `.sha256` file and a build provenance attestation, native binaries are smoke-tested on their runners, and a path-filtered CI job smoke-tests the image (PR [#32](https://github.com/drbelt27/bookstack-mcp/pull/32)).
+- Add the Glama badge, `server.json` for the MCP Registry, the registry image label and a catalog guide (PRs [#33](https://github.com/drbelt27/bookstack-mcp/pull/33), [#35](https://github.com/drbelt27/bookstack-mcp/pull/35)).
+- Document three install paths (native, Docker STDIO, self-hosted) and client setup (PR [#34](https://github.com/drbelt27/bookstack-mcp/pull/34)).
 - Fix the webhook proxy guide: the proxy must add `X-Webhook-Secret` only for requests from BookStack itself (loopback), otherwise the secret authenticates every caller on the Internet.
-- Refresh the repository landing page and organize the detailed documentation into dedicated guides.
-- Add release, development-version and build badges.
 
 ## 0.15.0 — 2026-11-28 (development)
 
