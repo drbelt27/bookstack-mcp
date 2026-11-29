@@ -37,7 +37,6 @@ fn build_ctx(url: &str, token_id: &str, token_secret: &str) -> Ctx {
         .build()
         .expect("Failed to build HTTP client");
     let public = env_trim("BSMCP_BOOKSTACK_PUBLIC_URL");
-    let cfg = BackendConfig::new(BackendKind::BookStack, url, Some(&public));
     let configured = if url.is_empty() {
         Some("BSMCP_BOOKSTACK_URL is not set")
     } else if token_id.is_empty() || token_secret.is_empty() {
@@ -45,6 +44,11 @@ fn build_ctx(url: &str, token_id: &str, token_secret: &str) -> Ctx {
     } else {
         None
     };
+    // Unconfigured: an empty API URL makes every backend call fail locally, so
+    // `initialize` (which builds instructions from the backend) never sends an
+    // empty-credential request to BookStack.
+    let api_url = if configured.is_some() { "" } else { url };
+    let cfg = BackendConfig::new(BackendKind::BookStack, api_url, Some(&public));
     Ctx {
         client: cfg.client(token_id, token_secret, http),
         configured,
@@ -98,11 +102,15 @@ pub async fn run() -> i32 {
         "stdio_started"
     );
 
-    let mut lines = BufReader::new(stdin()).lines();
+    let mut input = BufReader::new(stdin());
     let mut out = stdout();
+    let mut buf = Vec::new();
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
+        buf.clear();
+        // Bytes, not `lines()`: a non-UTF-8 line must get a parse error, not end the session.
+        match input.read_until(b'\n', &mut buf).await {
+            Ok(n) if n > 0 => {
+                let line = String::from_utf8_lossy(&buf);
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -115,7 +123,7 @@ pub async fn run() -> i32 {
                     }
                 }
             }
-            Ok(None) => return 0,
+            Ok(_) => return 0,
             Err(e) => {
                 tracing::error!(error = %e, "stdin_read_failed");
                 return 1;
@@ -215,5 +223,12 @@ mod tests {
         assert_eq!(ping["result"], json!({}));
         let bad = handle_line("{not json", &c).await.unwrap();
         assert!(bad.contains("-32700"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_line_gets_parse_error() {
+        let c = ctx("", "");
+        let bad = String::from_utf8_lossy(&[0xff, b'{']).to_string();
+        assert!(handle_line(&bad, &c).await.unwrap().contains("-32700"));
     }
 }

@@ -260,3 +260,9 @@ docker buildx build --builder multiarch --platform linux/amd64,linux/arm64 \
 # v0.13.0: bsmcp-worker is the same image as bsmcp-embedder, selected
 # via --role=worker at run-time. No separate Dockerfile.
 ```
+
+## STDIO verification
+
+- `scripts/smoke-stdio.sh <cmd...>`: protocol smoke on a binary or `docker run -i IMAGE --stdio` (CI job `Docker stdio smoke` runs it on the image).
+- `python scripts/tests/e2e-stdio-mock.py <binary>`: end-to-end against an in-process mock BookStack with synthetic data: valid/invalid token, two users isolated, no backend call without credentials, hidden tools refused, no secret in stdout/stderr.
+

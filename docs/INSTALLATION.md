@@ -191,13 +191,15 @@ The configs below follow each client's documented format but were **not tested**
 
 ### Streamable HTTP
 
-`/mcp` is the Streamable HTTP endpoint (same behaviour as `/mcp/sse`, which stays for existing clients). Browser requests with an unknown `Origin` get 403: set `BSMCP_PUBLIC_DOMAIN`, and add other origins with `BSMCP_ALLOWED_ORIGINS` (comma-separated). An unsupported `MCP-Protocol-Version` header gets 400.
+`/mcp` is the Streamable HTTP endpoint (same behaviour as `/mcp/sse`, which stays for existing clients). Browser requests with an unknown `Origin` get 403. The check is active once `BSMCP_PUBLIC_DOMAIN` or `BSMCP_INTERNAL_DOMAIN` is set (allowed: `https://<public domain>`, `http://<internal domain>`, loopback); add other origins with `BSMCP_ALLOWED_ORIGINS` (comma-separated). An unsupported `MCP-Protocol-Version` header gets 400.
 
 ### Verifying a download
 
 ```bash
-sha256sum -c bsmcp-server-<version>-<platform>.tar.gz.sha256
-gh attestation verify bsmcp-server-<version>-<platform>.tar.gz --repo drbelt27/bookstack-mcp
+# Linux/macOS (Windows: compare `Get-FileHash -Algorithm SHA256 <file>` with the .sha256 file)
+sha256sum -c bsmcp-server-v<version>-<target>.tar.gz.sha256
+gh attestation verify bsmcp-server-v<version>-<target>.tar.gz --repo drbelt27/bookstack-mcp
+# from a clone of the repo (the archive does not include scripts/):
 scripts/smoke-stdio.sh ./bsmcp-server --stdio
 ```
 

@@ -38,6 +38,9 @@ RUN --mount=type=cache,target=/app/target,id=server-target-${TARGETPLATFORM} \
 
 FROM ubuntu:24.04
 
+# MCP Registry ownership check: must equal `name` in server.json.
+LABEL io.modelcontextprotocol.server.name="io.github.drbelt27/bookstack-mcp"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3t64 gosu \
  && rm -rf /var/lib/apt/lists/*
