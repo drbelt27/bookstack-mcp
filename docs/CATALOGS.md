@@ -24,8 +24,9 @@ credentials, so no mock backend is needed. The same flow is exercised in CI by
 `scripts/smoke-stdio.sh` against `docker/Dockerfile.server`.
 
 Values for `https://glama.ai/mcp/servers/drbelt27/bookstack-mcp/admin/dockerfile`
-(entered by the maintainer; these mirror the repo Dockerfile, they have not been
-run through the Glama UI):
+(entered by the maintainer; build steps follow the builder stage of the repo
+Dockerfile, and the CMD runs the binary directly instead of through `entrypoint.sh`;
+not run through the Glama UI):
 
 - **Base image:** `ubuntu:24.04`
 - **Build steps:**

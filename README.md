@@ -82,7 +82,7 @@ Three ways to run it. Pick one:
 
 ### Quick Start — Native (STDIO)
 
-1. Download `bsmcp-server-<version>-<platform>` (`.tar.gz`, or `.zip` on Windows) and its `.sha256` from [Releases](https://github.com/drbelt27/bookstack-mcp/releases), and check it with `sha256sum -c`. (`--stdio` is available from the first release after 0.15.0.)
+1. Download `bsmcp-server-v<version>-<target>` (`.tar.gz`, or `.zip` on Windows; targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) and its `.sha256` from [Releases](https://github.com/drbelt27/bookstack-mcp/releases), and verify the checksum (`sha256sum -c` on Linux/macOS, `Get-FileHash` on Windows). `--stdio` ships from release 0.16.0.
 2. Create a BookStack API token (**My Account > Access & Security > API Tokens**).
 3. Register it with your MCP client, for example Claude Code:
 

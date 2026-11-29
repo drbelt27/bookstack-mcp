@@ -102,11 +102,15 @@ pub async fn run() -> i32 {
         "stdio_started"
     );
 
-    let mut lines = BufReader::new(stdin()).lines();
+    let mut input = BufReader::new(stdin());
     let mut out = stdout();
+    let mut buf = Vec::new();
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
+        buf.clear();
+        // Bytes, not `lines()`: a non-UTF-8 line must get a parse error, not end the session.
+        match input.read_until(b'\n', &mut buf).await {
+            Ok(n) if n > 0 => {
+                let line = String::from_utf8_lossy(&buf);
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -119,7 +123,7 @@ pub async fn run() -> i32 {
                     }
                 }
             }
-            Ok(None) => return 0,
+            Ok(_) => return 0,
             Err(e) => {
                 tracing::error!(error = %e, "stdin_read_failed");
                 return 1;
@@ -219,5 +223,12 @@ mod tests {
         assert_eq!(ping["result"], json!({}));
         let bad = handle_line("{not json", &c).await.unwrap();
         assert!(bad.contains("-32700"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_line_gets_parse_error() {
+        let c = ctx("", "");
+        let bad = String::from_utf8_lossy(&[0xff, b'{']).to_string();
+        assert!(handle_line(&bad, &c).await.unwrap().contains("-32700"));
     }
 }

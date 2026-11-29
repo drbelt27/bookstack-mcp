@@ -281,7 +281,7 @@ jobs:
         run: |
           BIN=target/${{ matrix.target }}/release/bsmcp-server
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
-          scripts/smoke-stdio.sh "$BIN" --stdio
+          bash scripts/smoke-stdio.sh "$BIN" --stdio
 
       - name: Package archive (tar.gz)
         if: matrix.archive == 'tar.gz'
