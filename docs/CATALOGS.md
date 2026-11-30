@@ -6,51 +6,74 @@ Prerequisites for listing the server. Nothing here is published automatically.
 
 | Catalog | State |
 |---|---|
-| Glama | Listed (`glama.json` claims the repo). Release config below is entered in the Glama admin UI. |
-| Awesome MCP Servers | Glama badge is in the README. PR to `punkpeye/awesome-mcp-servers` not opened. |
-| Official MCP Registry | `server.json` validates against the official schema. Not published. |
-| Docker MCP Catalog | Template below. Not submitted. |
+| Glama | Release 0.16.0 published November 30, 2026; build and tool discovery passed. |
+| Awesome MCP Servers | [PR #21205](https://github.com/punkpeye/awesome-mcp-servers/pull/21205) open; Glama badge is in the README. |
+| Official MCP Registry | `io.github.drbelt27/bookstack-mcp` version 0.16.0 published. |
+| Docker MCP Catalog | Not submitted; use the published GHCR image directly. |
 
 `server.json` and the `io.modelcontextprotocol.server.name` image label point at
-`ghcr.io/drbelt27/bsmcp-server:0.16.0`. `--stdio` shipped after 0.15.0, so
-**publish to the Registry only after the first release that contains it**, and
-set `version` and `identifier` to that release (the tag must exist on GHCR).
+`ghcr.io/drbelt27/bsmcp-server:0.16.0`. This tag contains `--stdio` and is
+already published; update `server.json` to match a future release before
+publishing that version to the Registry.
 
-## Glama (validation by starting the server)
+## Glama — verified release configuration
 
-Glama builds a container and starts it to check it initializes and lists tools.
-`--stdio` needs no database, port or BookStack, and `tools/list` works without
-credentials, so no mock backend is needed. The same flow is exercised in CI by
-`scripts/smoke-stdio.sh` against `docker/Dockerfile.server`.
+Glama published release 0.16.0 after a successful build test (November 30,
+2026; build ID `01a22b91-73c3-73d1-9f48-cc9e54f768e2`). The test compiled
+`bsmcp-server` and discovered 58 tools without a reachable BookStack instance.
+It did **not** test content operations with real credentials. Glama generates
+the repository clone in `/app` and uses `mcp-proxy`; neither belongs in the
+build steps below.
 
-Values for `https://glama.ai/mcp/servers/drbelt27/bookstack-mcp/admin/dockerfile`
-(entered by the maintainer; build steps follow the builder stage of the repo
-Dockerfile, and the CMD runs the binary directly instead of through `entrypoint.sh`;
-not run through the Glama UI):
+Values used on the [Glama Dockerfile page](https://glama.ai/mcp/servers/drbelt27/bookstack-mcp/admin/dockerfile):
 
-- **Base image:** `ubuntu:24.04`
-- **Build steps:**
-  1. `apt-get update && apt-get install -y --no-install-recommends curl build-essential pkg-config libssl-dev ca-certificates`
-  2. `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.93.0`
-  3. `/root/.cargo/bin/cargo build --release -p bsmcp-server`
-- **CMD arguments:** `["target/release/bsmcp-server", "--stdio"]`
+- **Base image:** `debian:trixie-slim` (Node.js 26 and Python 3.15 left at Glama's defaults).
+- **Build steps** (JSON array):
+
+```json
+[
+  "apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev ca-certificates curl",
+  "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.93.0",
+  "cd /app && /root/.cargo/bin/cargo build --release --locked -p bsmcp-server"
+]
+```
+
+- **CMD arguments** (JSON array; keep Glama's `mcp-proxy`):
+
+```json
+["mcp-proxy", "--", "/app/target/release/bsmcp-server", "--stdio"]
+```
+
 - **Environment variables JSON schema:**
 
 ```json
 {
   "type": "object",
-  "required": ["BSMCP_BOOKSTACK_URL", "BSMCP_BOOKSTACK_TOKEN_ID", "BSMCP_BOOKSTACK_TOKEN_SECRET"],
   "properties": {
     "BSMCP_BOOKSTACK_URL": { "type": "string", "description": "BookStack base URL" },
     "BSMCP_BOOKSTACK_TOKEN_ID": { "type": "string", "description": "BookStack API token ID" },
     "BSMCP_BOOKSTACK_TOKEN_SECRET": { "type": "string", "description": "BookStack API token secret" }
-  }
+  },
+  "required": ["BSMCP_BOOKSTACK_URL", "BSMCP_BOOKSTACK_TOKEN_ID", "BSMCP_BOOKSTACK_TOKEN_SECRET"]
 }
 ```
 
-- **Placeholder parameters:** `BSMCP_BOOKSTACK_URL=http://localhost:6875`,
-  `BSMCP_BOOKSTACK_TOKEN_ID=placeholder`, `BSMCP_BOOKSTACK_TOKEN_SECRET=placeholder`
-  (fake values; nothing contacts a real instance during listing).
+- **Placeholder parameters** (JSON object matching the required schema keys):
+
+```json
+{
+  "BSMCP_BOOKSTACK_URL": "http://127.0.0.1:9",
+  "BSMCP_BOOKSTACK_TOKEN_ID": "glama-placeholder-id",
+  "BSMCP_BOOKSTACK_TOKEN_SECRET": "glama-placeholder-secret"
+}
+```
+
+- **Diagnostic files:** empty. **Pinned commit:** empty in the successful
+  build (Glama cloned the current default branch).
+
+These placeholders are fake; never submit production URLs or credentials for
+the Glama build test. The successful Glama build and tool discovery do not
+establish that authenticated operations work on Glama.
 
 ## Docker MCP Catalog
 
@@ -95,6 +118,6 @@ field names (taken from its CONTRIBUTING guide, not run). The arguments
 
 ## Awesome MCP Servers
 
-Open a PR to `punkpeye/awesome-mcp-servers` adding one alphabetical line in the
-right category and mention the Glama listing. The backlink (badge) is already in
-the README.
+[PR #21205](https://github.com/punkpeye/awesome-mcp-servers/pull/21205) adds
+BookStack MCP under Knowledge & Memory. The Glama backlink (badge) is already
+in the README; the list's maintainers have not merged the PR yet.
