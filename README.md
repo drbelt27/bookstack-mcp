@@ -6,7 +6,7 @@
 
 Connect your self-hosted [BookStack](https://www.bookstackapp.com/) knowledge base to AI assistants through the Model Context Protocol.
 
-[![Development version](https://img.shields.io/badge/development-v0.16.0-blue)](Cargo.toml)
+[![Development version](https://img.shields.io/badge/development-v0.16.1-blue)](Cargo.toml)
 [![Build main](https://github.com/drbelt27/bookstack-mcp/actions/workflows/build-main.yml/badge.svg?branch=main)](https://github.com/drbelt27/bookstack-mcp/actions/workflows/build-main.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
@@ -152,7 +152,7 @@ For full setup and connection instructions, see [Installation](docs/INSTALLATION
 
 ## Releases and packages
 
-Current development version: **0.16.0**. No versioned GitHub Release has been published yet. See [build status](https://github.com/drbelt27/bookstack-mcp/actions/workflows/build-main.yml) for the rolling development stream.
+Current development version: **0.16.1**. The latest published release is [v0.16.0](https://github.com/drbelt27/bookstack-mcp/releases/tag/v0.16.0); 0.16.1 will be available only after its release workflow completes. See [build status](https://github.com/drbelt27/bookstack-mcp/actions/workflows/build-main.yml) for the rolling development stream.
 
 - [GitHub Releases](https://github.com/drbelt27/bookstack-mcp/releases) — versioned releases and native server archives when published.
 - [Server container](https://github.com/drbelt27/bookstack-mcp/pkgs/container/bsmcp-server) and [embedder container](https://github.com/drbelt27/bookstack-mcp/pkgs/container/bsmcp-embedder) — GHCR images.

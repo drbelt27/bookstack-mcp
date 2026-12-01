@@ -4,6 +4,11 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
+## 0.16.1 — 2026-12-01
+
+- Clarify six MCP mutation tool descriptions: effects, return values, when to use related tools, permission-change risks, and LibStack limitations. Tool names, schemas, count and execution are unchanged (PR [#39](https://github.com/drbelt27/bookstack-mcp/pull/39)).
+- Document the Glama 0.16.0 build configuration that successfully compiled the server and discovered its tools (PR [#38](https://github.com/drbelt27/bookstack-mcp/pull/38)).
+
 ## 0.16.0 — 2026-11-29
 
 Multi-transport: native STDIO, Streamable HTTP, simpler distribution. Existing installations need no configuration change.
