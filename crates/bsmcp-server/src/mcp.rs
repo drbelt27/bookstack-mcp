@@ -2382,7 +2382,7 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
         tool("list_shelves", "List all shelves.", paginated_schema()),
         tool("get_shelf", "Get a shelf by ID, including its books.",
             id_schema("shelf_id")),
-        tool("create_shelf", "Create a new shelf.", name_desc_schema()),
+        tool("create_shelf", "Create a shelf with a name and purpose description; returns its ID and URL. This does not assign books: use move_book_to_shelf for an existing book, or update_shelf to set the shelf's book list.", name_desc_schema()),
         tool("update_shelf", "Update a shelf's name, description, or set which books it contains via the 'books' array (replaces all existing book assignments on this shelf).", json!({
             "type": "object",
             "properties": {
@@ -2412,7 +2412,7 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
             },
             "required": ["name", "description"]
         })),
-        tool("update_book", "Update a book.",
+        tool("update_book", "Change a book's name or description using its Book ID from list_books or get_book; returns its ID and URL. Supply only the metadata fields to change. Use move_book_to_shelf to change its shelf, or update_page to edit a page's content.",
             update_schema("book_id", &["name", "description"])),
         tool("delete_book", "Delete a book and all its chapters/pages.",
             id_schema("book_id")),
@@ -2558,9 +2558,9 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
             },
             "required": ["name", "uploaded_to"]
         })),
-        tool("update_attachment", "Update an attachment.",
+        tool("update_attachment", "Change an existing attachment's name by ID, or its link on BookStack; LibStack does not support link attachments. Returns the updated attachment. Use get_attachment to check its details first, create_attachment on BookStack for a new link, or upload_attachment for a new file; this tool does not replace file contents.",
             update_schema("attachment_id", &["name", "link"])),
-        tool("delete_attachment", "Delete an attachment.",
+        tool("delete_attachment", "Delete one attachment by ID, not its parent page. Check with get_attachment first. Do not assume it can be restored via the recycle bin; use update_attachment instead to correct its name or link.",
             id_schema("attachment_id")),
         tool("upload_attachment", "Upload a file attachment to a page. Use staging_id from prepare_upload for local files, or url to fetch from a remote URL.", json!({
             "type": "object",
@@ -2629,7 +2629,7 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
             },
             "required": ["comment_id"]
         })),
-        tool("delete_comment", "Delete a comment.",
+        tool("delete_comment", "Delete one comment by ID. Check it with get_comment first; use update_comment if you only need to correct its text. Do not assume it can be restored via the recycle bin.",
             id_schema("comment_id")),
 
         // Recycle Bin
@@ -2705,7 +2705,7 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
             },
             "required": ["content_type", "content_id"]
         })),
-        tool("update_content_permissions", "Update permissions for a content item.", json!({
+        tool("update_content_permissions", "BookStack only (unavailable on LibStack): change a page, chapter, book, or shelf's owner and/or access rules. Read current overrides with get_content_permissions first: omitted categories stay unchanged, but an empty role_permissions array removes all role overrides on the item. Changes can alter other users' access; confirm the target and intended rules before calling. Returns the updated permissions, subject to the caller's BookStack privileges.", json!({
             "type": "object",
             "properties": {
                 "content_type": { "type": "string", "enum": ["page", "chapter", "book", "shelf"], "description": "Content type" },
@@ -3010,6 +3010,25 @@ mod tests {
     fn tools_list_count_is_60_without_semantic() {
         let tools = tool_definitions(false, BackendKind::BookStack);
         assert_eq!(tools.len(), 60, "expected 59 CRUD + 1 directory = 60 tools");
+    }
+
+    #[test]
+    fn mutation_tool_definitions_disclose_effects_and_routing() {
+        let tools = tool_definitions(false, BackendKind::BookStack);
+        let description = |name: &str| -> &str {
+            tools.iter().find(|tool| tool["name"] == name).unwrap()["description"]
+                .as_str()
+                .unwrap()
+        };
+        assert!(description("create_shelf").contains("move_book_to_shelf"));
+        assert!(description("update_book").contains("move_book_to_shelf"));
+        assert!(description("update_book").contains("Book ID"));
+        assert!(description("update_attachment").contains("get_attachment"));
+        assert!(description("delete_attachment").contains("Do not assume it can be restored"));
+        assert!(description("delete_comment").contains("Do not assume it can be restored"));
+        assert!(description("update_content_permissions").contains("empty role_permissions"));
+        assert!(description("update_content_permissions").contains("get_content_permissions"));
+        assert!(description("update_content_permissions").contains("unavailable on LibStack"));
     }
 
     /// Issue #156: LibStack keeps every BookStack tool name and adds the
