@@ -84,7 +84,11 @@ impl PostgresDb {
                    and the precision-cascade pool multipliers, persisted as
                    JSON blobs. Empty/NULL means: use defaults. */
                 kb_scopes_json TEXT,
-                cascade_multipliers_json TEXT
+                cascade_multipliers_json TEXT,
+                /* Issue #48 — embedder overrides (JSON) and the provider API
+                   key (AES-GCM, same key as the token tables). */
+                embed_settings_json TEXT,
+                embed_api_key_enc TEXT
                 /* Issue #122 — the v0.13.0-RC `indexed_shelves_json` column
                    (and the v0.12.x `hive_shelf_id` + `user_journals_shelf_id`
                    columns it replaced) are dropped via the migration block
@@ -123,6 +127,8 @@ impl PostgresDb {
             // multipliers. IF NOT EXISTS keeps the migration idempotent.
             "ALTER TABLE global_settings ADD COLUMN IF NOT EXISTS kb_scopes_json TEXT",
             "ALTER TABLE global_settings ADD COLUMN IF NOT EXISTS cascade_multipliers_json TEXT",
+            "ALTER TABLE global_settings ADD COLUMN IF NOT EXISTS embed_settings_json TEXT",
+            "ALTER TABLE global_settings ADD COLUMN IF NOT EXISTS embed_api_key_enc TEXT",
             // Issue #122 — drop the v0.13.0-RC `indexed_shelves_json` column
             // (#120, which itself replaced the v0.12.x `hive_shelf_id` +
             // `user_journals_shelf_id` pair, also dropped here). The indexer
@@ -641,7 +647,7 @@ impl DbBackend for PostgresDb {
     async fn get_global_settings(&self) -> Result<GlobalSettings, String> {
         let row = sqlx::query(
             "SELECT set_by_token_hash, updated_at,
-                    kb_scopes_json, cascade_multipliers_json
+                    kb_scopes_json, cascade_multipliers_json, embed_settings_json
              FROM global_settings WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -660,7 +666,12 @@ impl DbBackend for PostgresDb {
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_default();
+                let embed_json: Option<String> = r.get("embed_settings_json");
                 GlobalSettings {
+                    embed: embed_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
                     set_by_token_hash: r.get("set_by_token_hash"),
                     updated_at: r.get("updated_at"),
                     kb_scopes,
@@ -697,22 +708,53 @@ impl DbBackend for PostgresDb {
                 .map_err(|e| format!("save_global_settings: serialize cascade_multipliers: {e}"))?,
         );
 
+        let embed_json = serde_json::to_string(&settings.embed)
+            .map_err(|e| format!("save_global_settings: serialize embed: {e}"))?;
+
         sqlx::query(
             "UPDATE global_settings
              SET set_by_token_hash = $1,
                  updated_at = $2,
                  kb_scopes_json = $3,
-                 cascade_multipliers_json = $4
+                 cascade_multipliers_json = $4,
+                 embed_settings_json = $5
              WHERE id = 1",
         )
         .bind(&final_setter)
         .bind(Self::now_secs())
         .bind(&kb_scopes_json)
         .bind(&cascade_multipliers_json)
+        .bind(&embed_json)
         .execute(&self.pool)
         .await
         .map_err(|e| format!("save_global_settings: {e}"))?;
         Ok(())
+    }
+
+    async fn get_embed_api_key(&self) -> Result<Option<String>, String> {
+        let enc: Option<String> =
+            sqlx::query_scalar("SELECT embed_api_key_enc FROM global_settings WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("get_embed_api_key: {e}"))?
+                .flatten();
+        match enc {
+            None => Ok(None),
+            Some(e) => self
+                .decrypt(&e)
+                .map(Some)
+                .ok_or_else(|| "embed API key cannot be decrypted".to_string()),
+        }
+    }
+
+    async fn set_embed_api_key(&self, key: Option<&str>) -> Result<(), String> {
+        let enc = key.map(|k| self.encrypt(k));
+        sqlx::query("UPDATE global_settings SET embed_api_key_enc = $1 WHERE id = 1")
+            .bind(enc)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("set_embed_api_key: {e}"))
     }
 }
 

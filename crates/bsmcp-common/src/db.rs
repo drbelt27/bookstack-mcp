@@ -45,6 +45,14 @@ pub trait DbBackend: Send + Sync + 'static {
         set_by_token_hash: &str,
     ) -> Result<(), String>;
 
+    /// Embedding provider API key (issue #48), stored AES-GCM encrypted. Write-only
+    /// from the UI: callers outside the embedder only ever test `is_some()`.
+    /// `Err` when a stored value cannot be decrypted.
+    async fn get_embed_api_key(&self) -> Result<Option<String>, String>;
+
+    /// Set (`Some`) or clear (`None`) the embedding provider API key.
+    async fn set_embed_api_key(&self, key: Option<&str>) -> Result<(), String>;
+
     // --- Admin TOTP second factor (issue #45), keyed by token-id hash ---
 
     /// Load an admin's TOTP row (secret decrypted). `Err` when the stored
