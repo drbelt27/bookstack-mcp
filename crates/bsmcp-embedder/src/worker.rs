@@ -606,6 +606,17 @@ impl IndexWorker {
         let mut newest_seen = last_walk.clone();
         let mut reconciled = 0usize;
         let mut deferred = 0usize;
+        let mut found_unseen = 0usize;
+        // A webhook already queued these pages: not evidence of a missing webhook.
+        let queued: std::collections::HashSet<String> = self
+            .index_db
+            .list_index_jobs(500)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|j| j.status == "pending" || j.status == "running")
+            .map(|j| j.scope)
+            .collect();
         for page in pages {
             let Some(page_id) = page.get("id").and_then(|v| v.as_i64()) else {
                 continue;
@@ -615,6 +626,15 @@ impl IndexWorker {
                 .and_then(|v| v.as_str())
                 .map(String::from);
 
+            // A page whose indexed copy is already at this updated_at was
+            // handled by a webhook; only the rest proves webhooks are missing.
+            if updated_at.is_some()
+                && !queued.contains(&format!("page:{page_id}"))
+                && !matches!(self.index_db.get_indexed_page(page_id).await,
+                    Ok(Some(p)) if p.page_updated_at == updated_at)
+            {
+                found_unseen += 1;
+            }
             match self.reconcile_page(page_id).await {
                 Ok(()) => reconciled += 1,
                 Err(e) => {
@@ -649,6 +669,17 @@ impl IndexWorker {
         self.index_db
             .set_index_meta("last_delta_walk_at", &advance_to)
             .await?;
+        // Read by the admin Webhooks page (webhook_health.rs): the delta walk
+        // found changes no webhook had delivered.
+        if found_unseen > 0 {
+            if let Err(e) = self
+                .index_db
+                .set_index_meta("last_delta_changed_at", &current_unix().to_string())
+                .await
+            {
+                tracing::debug!(error = %e, "indexworker_delta_changed_stamp_failed");
+            }
+        }
         tracing::info!(
             reconciled,
             deferred,

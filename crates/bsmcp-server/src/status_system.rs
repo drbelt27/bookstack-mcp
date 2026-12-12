@@ -23,7 +23,7 @@ const ADMIN_CACHE_TTL: Duration = Duration::from_secs(300);
 /// a flood of bad requests cannot turn into a flood of writes.
 const REJECT_WRITE_GAP_SECS: i64 = 60;
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -59,6 +59,7 @@ pub async fn record_webhook_accepted(db: &dyn IndexDb, payload: &serde_json::Val
         .set_index_meta("last_webhook_at", &now().to_string())
         .await;
     let _ = db.set_index_meta("last_webhook_event", &event).await;
+    crate::webhook_health::bump_accepted(db, now()).await;
 }
 
 pub async fn record_webhook_rejected(db: &dyn IndexDb) {

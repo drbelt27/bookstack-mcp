@@ -13,6 +13,7 @@ mod stats;
 mod status_system;
 mod status_ui;
 mod stdio;
+mod webhook_health;
 
 use std::env;
 use std::net::SocketAddr;
@@ -419,6 +420,12 @@ async fn handle_webhook(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
+    // Admin self-test (webhook_health.rs): authenticated, but not a real event,
+    // so it is not recorded as one and queues nothing.
+    if payload.get("event").and_then(|v| v.as_str()) == Some(webhook_health::SELFTEST_EVENT) {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
     status_system::record_webhook_accepted(state.index_db.as_ref(), &payload).await;
 
     if let Err(e) = semantic.handle_webhook(&payload).await {
@@ -629,6 +636,11 @@ fn status_routes(state: &sse::AppState) -> Router<sse::AppState> {
         .route(
             "/status/checks",
             axum::routing::post(status_system::handle_checks),
+        )
+        .route("/webhooks", get(webhook_health::handle_page))
+        .route(
+            "/webhooks/test",
+            axum::routing::post(webhook_health::handle_self_test),
         )
         .route(
             "/jobs/embed/{id}/cancel",
