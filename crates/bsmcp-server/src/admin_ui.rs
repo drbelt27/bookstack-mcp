@@ -43,6 +43,7 @@ type Shown = fn(&Features) -> bool;
 const NAV: &[(&str, &str, Shown)] = &[
     ("/settings", "Settings", |f| f.settings),
     ("/status", "Status", |f| f.semantic),
+    ("/stats", "Statistics", |f| f.semantic),
     ("/webhooks", "Webhooks", |f| f.webhooks),
 ];
 
@@ -115,6 +116,16 @@ const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
 
 /// HTML response with the admin security headers.
 pub fn respond(status: StatusCode, html: String) -> Response {
+    // The update notice goes only on successful (authenticated) pages, never on 401/403 and friends.
+    let html = if status == StatusCode::OK {
+        html.replacen(
+            "<main id=\"main\">\n",
+            &format!("<main id=\"main\">\n{}", crate::update_check::banner()),
+            1,
+        )
+    } else {
+        html
+    };
     (status, SECURITY_HEADERS, Html(html)).into_response()
 }
 

@@ -79,6 +79,10 @@ struct Loaded {
     reranker: Option<Arc<dyn Reranker>>,
 }
 
+/// Batch size the job worker runs with (0 until it starts); shown on `/health`.
+static BATCH_SIZE_IN_EFFECT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 struct AppState {
     /// Load progress, surfaced on `/health` and `/ready`.
     status: ready::LoadStatus,
@@ -743,6 +747,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "provider": state.provider_name,
         "model": loaded.map(|l| l.model_name.as_str()),
         "dimensions": loaded.map(|l| l.embedder.dims()),
+        "batch_size": BATCH_SIZE_IN_EFFECT.load(std::sync::atomic::Ordering::Relaxed),
         "load": state.status.to_json(),
         "reranker": reranker,
         "stats": stats.map(|s| json!({
@@ -989,6 +994,7 @@ async fn job_queue_worker(
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(32);
+    BATCH_SIZE_IN_EFFECT.store(batch_size, std::sync::atomic::Ordering::Relaxed);
     // BSMCP_JOB_TIMEOUT_SECS supersedes the legacy BSMCP_EMBED_JOB_TIMEOUT.
     // The new var matches the worker + reconciler naming so all three share
     // one knob; the legacy env stays as a fallback for existing deployments.

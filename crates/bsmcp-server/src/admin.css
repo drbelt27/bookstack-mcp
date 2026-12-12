@@ -73,6 +73,7 @@ h1 + .lede, .lede { margin: 0 0 1rem; color: var(--ink-2); max-width: 65ch; }
 p, .help { max-width: 65ch; }
 .help { color: var(--ink-2); font-size: 0.875rem; margin: 0.25rem 0 0.75rem; }
 .muted { color: var(--ink-2); }
+.notice { border-left: 3px solid var(--accent); padding: 0.35rem 0.75rem; margin: 0 0 1rem; }
 
 /* Tables: the main reading surface. */
 .scroll { overflow-x: auto; }

@@ -48,6 +48,10 @@ crates/
                          New admin pages add a NAV row; see DESIGN.md (no inline
                          script/style, ever)
     src/admin.css        The one admin stylesheet (tokens on :root, light/dark)
+    src/update_check.rs  Cached GitHub latest-release check (6 h, BSMCP_UPDATE_CHECK=false
+                         disables) -> notice banner in the admin shell
+    src/stats.rs         Admin /stats page + in-memory 24h hourly search counters
+                         (numbers only, reset on restart)
     src/status_ui.rs     /status body (summary + job tables)
     src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
     src/admin_2fa.rs     TOTP second factor for the /settings login (BSMCP_ADMIN_2FA):
@@ -133,6 +137,7 @@ All prefixed `BSMCP_`. See `.env.example` for full list. Key ones:
 - `BSMCP_SEMANTIC_SEARCH` — `true` to enable semantic tools
 - `BSMCP_EMBEDDER_URL` — embedder HTTP endpoint (default: `http://bsmcp-embedder:8081`)
 - `BSMCP_WEBHOOK_SECRET` — constant-time verified webhook secret
+- `BSMCP_UPDATE_CHECK` — `false` disables the GitHub latest-release check behind the admin update notice (default on; air-gapped installs should set it)
 
 **Embedder:**
 - `BSMCP_EMBED_TOKEN_ID` / `BSMCP_EMBED_TOKEN_SECRET` — BookStack API token for crawling

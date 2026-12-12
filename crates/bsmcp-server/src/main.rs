@@ -10,9 +10,11 @@ mod semantic;
 mod settings_ui;
 mod sse;
 mod staging;
+mod stats;
 mod status_system;
 mod status_ui;
 mod stdio;
+mod update_check;
 mod webhook_health;
 
 use std::env;
@@ -307,6 +309,7 @@ async fn main() {
     state.spawn_cleanup();
     state.spawn_backup();
     settings_ui::spawn_settings_cleanup(state.settings_sessions.clone());
+    update_check::spawn();
 
     let mut app = Router::new()
         // Streamable HTTP endpoint per the MCP spec; `/mcp/sse` stays for existing clients.
@@ -655,6 +658,7 @@ fn settings_routes(state: &sse::AppState) -> Router<sse::AppState> {
 fn status_routes(state: &sse::AppState) -> Router<sse::AppState> {
     Router::new()
         .route("/status", get(handle_status))
+        .route("/stats", get(stats::handle_stats))
         .route(
             "/status/checks",
             axum::routing::post(status_system::handle_checks),
@@ -1153,5 +1157,18 @@ mod gate_tests {
         let r = send(reqwest::Method::GET, &base, "/status", None, None).await;
         assert_eq!(r.status, 401);
         assert!(r.body.contains(r#"href="/settings""#));
+    }
+
+    #[tokio::test]
+    async fn stats_page_is_admin_only() {
+        let (base, cookie) = serve_admin(login_guard::NetConfig::default()).await;
+        let r = send(reqwest::Method::GET, &base, "/stats", None, None).await;
+        assert_eq!(r.status, 401);
+        assert_admin_headers(&r);
+        // Valid session, but the backend cannot confirm admin: refused, no stats leaked.
+        let r = send(reqwest::Method::GET, &base, "/stats", Some(&cookie), None).await;
+        assert_eq!(r.status, 403);
+        assert_admin_headers(&r);
+        assert!(!r.body.contains("Search (last 24 h)"));
     }
 }
