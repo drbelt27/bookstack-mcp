@@ -56,6 +56,7 @@ crates/
     src/stdio.rs         `--stdio` mode: MCP over stdin/stdout, env-var creds
                          (BSMCP_BOOKSTACK_TOKEN_ID/SECRET), no DB/port/key;
                          hides `directory` + `prepare_upload` from tools/list
+    src/webhook_health.rs Admin /webhooks page: health states, self-test, setup snippets
     src/staging.rs       File staging for upload_image / upload_attachment
     src/migrate.rs       SQLite → PostgreSQL migration tool
 

@@ -71,6 +71,18 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST https://mcp.example.com/webhook
 
 Then edit a page in BookStack and open `/status` (admin): **Last webhook received** must show a few seconds ago. **Last webhook rejected** means a request arrived without the right header: the rule is not matching, or BookStack is not arriving from loopback.
 
+**Webhooks page (admin).** With semantic search on and the BookStack backend, `/webhooks` in the admin UI shows the health, a self-test and these setup values with copy-paste snippets (nginx, Caddy, Apache; placeholder `<YOUR_BSMCP_WEBHOOK_SECRET>`, never the real secret). States, from `index_meta` (no new tables):
+- **Working**: an accepted webhook in the last 7 days (`STALE_AFTER_SECS`).
+- **Never received**: none yet.
+- **Stale**: none for over 7 days, or the delta walk found pages the index did not know (changed in BookStack, no webhook delivered them) in the last 24 h while no webhook was accepted in that time. The page then says the delta walk is covering for the webhooks. The worker records this as `last_delta_changed_at`. The signal is a heuristic: pages that already have a pending or running page-scope index job are not counted, but a queued job beyond the 500 most recent jobs, or an edit that only touched metadata, can still produce a false "covering" verdict.
+- **Rejecting**: the newest event was a rejection (within 24 h): the proxy does not add `X-Webhook-Secret`, or the secret differs.
+
+Counts are per UTC day (7 days), kept as `webhook_accepted_day_<n>` keys. Rejections are only timestamped (throttled to one write a minute).
+
+**Self-test** (`POST /webhooks/test`, admin session, same-origin, one run at a time, 10 s between runs). The server posts a marked `bsmcp_self_test` event with the secret in `X-Webhook-Secret` to `https://<BSMCP_PUBLIC_DOMAIN>/webhooks/bookstack`: the target comes only from configuration, redirects are not followed, 10 s timeout. It queues no index job and is not counted as a real event. **It sends your real `BSMCP_WEBHOOK_SECRET` in the header to that URL**, so a mistyped or hostile `BSMCP_PUBLIC_DOMAIN` would receive the secret: check the domain before you run it. Reading the result: 2xx accepted means the secret matches and the public path reaches the server; because the test sends the header itself it cannot prove that your proxy injects it (use a real page edit for that); 401/403 means the proxy blocks this caller (the loopback-only rule needs the server to reach its own public name over loopback, see step 1) or its secret differs; a network error means the public URL is not reachable from the server.
+
+`/webhooks/bookstack` is not covered by `BSMCP_SETTINGS_ALLOWED_IPS`: keep it reachable by BookStack when you restrict `/settings`.
+
 **Roll back.** Remove the line from `/etc/hosts`, run `virtualmin modify-web --domain mcp.example.com --remove-directive "Include /etc/apache2/bsmcp-webhook.conf"`, and delete the file.
 
 **Limits to know.**
