@@ -16,6 +16,8 @@ pub struct Features {
     pub semantic: bool,
     /// `BSMCP_SETTINGS_ENABLED`: `/settings` exists.
     pub settings: bool,
+    /// Semantic search on and the backend is BookStack: `/webhooks` applies.
+    pub webhooks: bool,
 }
 
 impl Features {
@@ -23,12 +25,15 @@ impl Features {
     pub const ALL: Features = Features {
         semantic: true,
         settings: true,
+        webhooks: true,
     };
 
     pub fn of(state: &crate::sse::AppState) -> Self {
         Features {
             semantic: state.semantic.is_some(),
             settings: state.net.settings_enabled(),
+            webhooks: state.semantic.is_some()
+                && state.backend.kind == bsmcp_common::backend::BackendKind::BookStack,
         }
     }
 }
@@ -38,6 +43,7 @@ type Shown = fn(&Features) -> bool;
 const NAV: &[(&str, &str, Shown)] = &[
     ("/settings", "Settings", |f| f.settings),
     ("/status", "Status", |f| f.semantic),
+    ("/webhooks", "Webhooks", |f| f.webhooks),
 ];
 
 const CSS: &str = include_str!("admin.css");
@@ -277,6 +283,7 @@ mod tests {
         let no_sem = Features {
             semantic: false,
             settings: true,
+            webhooks: false,
         };
         let h = page(Some("/settings"), no_sem, "Settings", "", "");
         assert!(!h.contains("/status") && h.contains("/settings"));
@@ -289,6 +296,7 @@ mod tests {
         let off = Features {
             semantic: true,
             settings: false,
+            webhooks: false,
         };
         let h = page(Some("/status"), off, "Status", "", "");
         assert!(!h.contains("/settings") && h.contains("/status"));
