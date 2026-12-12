@@ -31,7 +31,7 @@ fn now() -> i64 {
 }
 
 /// "5 min ago" for a unix timestamp; the raw (escaped) value if it is not one.
-fn ago(raw: &str) -> String {
+pub(crate) fn ago(raw: &str) -> String {
     let Ok(ts) = raw.trim().parse::<i64>() else {
         return esc(raw);
     };
@@ -80,7 +80,10 @@ pub async fn record_webhook_rejected(db: &dyn IndexDb) {
 // --- Admin detection ---
 
 /// Credentials of the caller: Bearer token or settings-session cookie.
-async fn caller_credentials(state: &AppState, headers: &HeaderMap) -> Option<(String, String)> {
+pub(crate) async fn caller_credentials(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(String, String)> {
     if let Ok(c) = sse::resolve_credentials(
         headers,
         state.db.as_ref(),
@@ -96,7 +99,7 @@ async fn caller_credentials(state: &AppState, headers: &HeaderMap) -> Option<(St
 
 /// Admin verdict, cached per token so an auto-refreshing page does not
 /// spend the token's API budget on `is_admin` every 5 seconds.
-async fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) async fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
     let Some((id, secret)) = caller_credentials(state, headers).await else {
         return false;

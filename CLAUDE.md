@@ -48,6 +48,8 @@ crates/
                          New admin pages add a NAV row; see DESIGN.md (no inline
                          script/style, ever)
     src/admin.css        The one admin stylesheet (tokens on :root, light/dark)
+    src/stats.rs         Admin /stats page + in-memory 24h hourly search counters
+                         (numbers only, reset on restart)
     src/status_ui.rs     /status body (summary + job tables)
     src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
     src/login_guard.rs   Per-IP login rate limit + backoff, client-IP resolution
