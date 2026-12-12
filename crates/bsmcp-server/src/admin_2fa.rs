@@ -1021,20 +1021,18 @@ mod tests {
         assert_eq!(set.len(), RECOVERY_CODES);
         let c = &codes[0];
         assert_eq!(c.len(), 19);
+        let (s1, s2) = (base32_encode(&random::<8>()), base32_encode(&random::<8>()));
         assert_eq!(
-            recovery_hash("s", c),
-            recovery_hash("s", &c.to_lowercase().replace('-', " "))
+            recovery_hash(&s1, c),
+            recovery_hash(&s1, &c.to_lowercase().replace('-', " "))
         );
-        assert_ne!(recovery_hash("s", c), recovery_hash("t", c));
+        assert_ne!(recovery_hash(&s1, c), recovery_hash(&s2, c));
     }
 
     #[test]
     fn otpauth_uri_has_no_token_id_and_qr_renders() {
         let u = otpauth_uri("ABCDEF", "0123456789abcdef");
-        assert!(
-            u.starts_with("otpauth://totp/BookStack%20MCP:admin-01234567?secret=ABCDEF"),
-            "{u}"
-        );
+        assert!(u.starts_with("otpauth://totp/BookStack%20MCP:admin-01234567?secret=ABCDEF"));
         assert!(qr_svg(&u).unwrap().starts_with("<?xml"));
     }
 
@@ -1412,6 +1410,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_double_submit_of_one_code_is_accepted_once() {
+        let s = new_state(Mode::Required);
+        let (secret, _) = enrol(&s, "admin").await;
+        let code = code_now(&secret, 1);
+        let (a, b) = tokio::join!(
+            verify_second_factor(&s, ip("203.0.113.5"), "admin", &code, "t"),
+            verify_second_factor(&s, ip("203.0.113.6"), "admin", &code, "t"),
+        );
+        let ok = [&a, &b].iter().filter(|o| ***o == Outcome::Ok).count();
+        assert_eq!(ok, 1, "exactly one submission wins: {a:?} / {b:?}");
+    }
+
+    /// Documented limit: 2FA covers cookie sessions; a valid Bearer token alone
+    /// still passes the /status + job-cancel gate, a bare cookie does not skip Origin.
+    #[test]
+    fn bearer_still_passes_the_job_gate_with_2fa_on_documented_limit() {
+        let urls = vec!["https://mcp.example.com".to_string()];
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "mcp.example.com".parse().unwrap());
+        let feat = Features::ALL;
+        assert!(crate::admin_ui::mutation_gate(true, false, &h, &urls, feat).is_none());
+        assert!(crate::admin_ui::mutation_gate(false, false, &h, &urls, feat).is_some());
+        assert!(crate::admin_ui::mutation_gate(false, true, &h, &urls, feat).is_some());
+    }
+
+    #[tokio::test]
     async fn save_needs_fresh_otp_when_enrolled_and_required_forces_enrolment() {
         let s = new_state(Mode::Required);
         let (secret, _) = enrol(&s, "admin").await;
@@ -1524,7 +1548,16 @@ mod tests {
             .with_ansi(false)
             .without_time()
             .finish();
+        // A global (sink) subscriber keeps every callsite "sometimes enabled"; without it,
+        // a parallel test that hits a callsite first caches it as disabled and the
+        // thread-local capture below silently misses events.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
         let _g = tracing::subscriber::set_default(sub);
+        tracing::callsite::rebuild_interest_cache();
         let s = new_state(Mode::Required);
         let (secret, codes) = enrol(&s, "TOKEN-ID-SENTINEL").await;
         let good = code_now(&secret, 1);
