@@ -421,7 +421,13 @@ pub async fn handle_self_test(State(state): State<AppState>, headers: HeaderMap)
             "<p>Set BSMCP_PUBLIC_DOMAIN to test the public webhook URL.</p>",
         );
     };
-    let Ok(_guard) = RUNNING.try_lock() else {
+    // Under test, wait instead of answering "Busy": parallel tests share this static.
+    let guard = if cfg!(test) {
+        Ok(RUNNING.lock().await)
+    } else {
+        RUNNING.try_lock()
+    };
+    let Ok(_guard) = guard else {
         return notice(
             StatusCode::TOO_MANY_REQUESTS,
             feat,
@@ -744,7 +750,8 @@ mod tests {
             Arc::new(bsmcp_common::time::TimezoneConfig::from_env()),
             5,
         );
-        let sid = settings_ui::issue_settings_session(&state.settings_sessions, token, "s").await;
+        let sid =
+            settings_ui::issue_settings_session(&state.settings_sessions, token, "s", false).await;
         let app = crate::status_routes(&state)
             .route(
                 "/webhooks/bookstack",
