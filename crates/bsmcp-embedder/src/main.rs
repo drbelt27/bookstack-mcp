@@ -994,7 +994,7 @@ async fn job_queue_worker(
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(32);
-    BATCH_SIZE_IN_EFFECT.store(batch_size, std::sync::atomic::Ordering::Relaxed);
+    BATCH_SIZE_IN_EFFECT.store(env_batch_size, std::sync::atomic::Ordering::Relaxed);
     // BSMCP_JOB_TIMEOUT_SECS supersedes the legacy BSMCP_EMBED_JOB_TIMEOUT.
     // The new var matches the worker + reconciler naming so all three share
     // one knob; the legacy env stays as a fallback for existing deployments.
@@ -1122,6 +1122,7 @@ async fn job_queue_worker(
                 tracing::info!(job_id = job.id, scope = %job.scope, "embedder_job_claimed");
                 let (delay_ms, batch_size) =
                     effective_job_tuning(settings_db.as_ref(), env_delay_ms, env_batch_size).await;
+                BATCH_SIZE_IN_EFFECT.store(batch_size, std::sync::atomic::Ordering::Relaxed);
                 let result = pipeline::run_pipeline(
                     &db,
                     &embedder,
