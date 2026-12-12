@@ -402,7 +402,7 @@ pub async fn run_pipeline(
     job_id: i64,
     scope: &str,
     delay_ms: u64,
-    _batch_size: usize,
+    batch_size: usize,
     consecutive_abort: usize,
 ) -> Result<PipelineResult, String> {
     tracing::info!(scope = %scope, job_id, "pipeline_starting");
@@ -546,6 +546,7 @@ pub async fn run_pipeline(
             force,
             &shelf_lookup,
             role_ctx.as_ref(),
+            batch_size,
         )
         .await
         {
@@ -626,6 +627,33 @@ struct PageOutcome {
     skipped: bool,
 }
 
+/// Embed `texts` in requests of at most `batch_size` texts each, so a long page
+/// can't exceed a provider's per-request payload cap (HTTP 413). Results keep
+/// input order; a provider returning the wrong vector count is an error rather
+/// than a silent truncation by the caller's `zip`.
+async fn embed_batched(
+    embedder: &dyn Embedder,
+    texts: Vec<String>,
+    batch_size: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    let batch_size = batch_size.max(1);
+    let expected = texts.len();
+    let mut out = Vec::with_capacity(expected);
+    for batch in texts.chunks(batch_size) {
+        let got = embedder.embed(batch.to_vec()).await?;
+        if got.len() != batch.len() {
+            return Err(format!(
+                "embedder returned {} vectors for {} texts",
+                got.len(),
+                batch.len()
+            ));
+        }
+        out.extend(got);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn embed_single_page(
     db: &Arc<dyn SemanticDb>,
     embedder: &Arc<dyn Embedder>,
@@ -634,6 +662,7 @@ async fn embed_single_page(
     force: bool,
     shelf_lookup: &HashMap<i64, String>,
     role_ctx: Option<&RoleContext>,
+    batch_size: usize,
 ) -> Result<PageOutcome, String> {
     let page = client.get_page(page_id).await?;
 
@@ -743,7 +772,7 @@ async fn embed_single_page(
         .iter()
         .map(|c| format!("{context_prefix}{}", c.content))
         .collect();
-    let embeddings = embedder.embed(texts).await?;
+    let embeddings = embed_batched(embedder.as_ref(), texts, batch_size).await?;
 
     // Store chunks with embeddings
     let chunk_inserts: Vec<ChunkInsert> = chunks
@@ -867,5 +896,73 @@ mod tests {
             vec!["query: ciao".to_string(), "query: hola".to_string()]
         );
         assert_eq!(with_prefix("", vec!["x".into()]), vec!["x".to_string()]);
+    }
+
+    /// Records each call's size; vector = [text length] so order is checkable.
+    struct Spy {
+        calls: std::sync::Mutex<Vec<usize>>,
+        short_by: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for Spy {
+        async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+            self.calls.lock().unwrap().push(texts.len());
+            let keep = texts.len().saturating_sub(self.short_by);
+            Ok(texts
+                .iter()
+                .take(keep)
+                .map(|t| vec![t.len() as f32])
+                .collect())
+        }
+        fn dims(&self) -> usize {
+            1
+        }
+        fn provider_name(&self) -> &str {
+            "spy"
+        }
+    }
+
+    fn spy(short_by: usize) -> Spy {
+        Spy {
+            calls: Default::default(),
+            short_by,
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_batched_splits_requests_and_keeps_order() {
+        let s = spy(0);
+        let texts: Vec<String> = (1..=7).map(|n| "x".repeat(n)).collect();
+        let out = embed_batched(&s, texts, 3).await.unwrap();
+        assert_eq!(*s.calls.lock().unwrap(), vec![3, 3, 1]);
+        let lens: Vec<f32> = out.into_iter().map(|v| v[0]).collect();
+        assert_eq!(lens, vec![1., 2., 3., 4., 5., 6., 7.]);
+    }
+
+    #[tokio::test]
+    async fn embed_batched_zero_batch_size_does_not_panic() {
+        let s = spy(0);
+        let out = embed_batched(&s, vec!["a".into(), "b".into()], 0)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(*s.calls.lock().unwrap(), vec![1, 1]);
+    }
+
+    #[tokio::test]
+    async fn embed_batched_empty_input_makes_no_request() {
+        let s = spy(0);
+        assert!(embed_batched(&s, vec![], 8).await.unwrap().is_empty());
+        assert!(s.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn embed_batched_rejects_wrong_vector_count() {
+        let s = spy(1);
+        let err = embed_batched(&s, vec!["a".into(), "b".into()], 8)
+            .await
+            .unwrap_err();
+        assert!(err.contains("1 vectors for 2 texts"), "{err}");
     }
 }
