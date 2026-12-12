@@ -3,7 +3,7 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::index::*;
-use crate::settings::GlobalSettings;
+use crate::settings::{AdminTotp, GlobalSettings};
 use crate::types::*;
 
 /// Core database operations (auth tokens, backups, global settings).
@@ -44,6 +44,42 @@ pub trait DbBackend: Send + Sync + 'static {
         settings: &GlobalSettings,
         set_by_token_hash: &str,
     ) -> Result<(), String>;
+
+    // --- Admin TOTP second factor (issue #45), keyed by token-id hash ---
+
+    /// Load an admin's TOTP row (secret decrypted). `Err` when the stored
+    /// secret cannot be decrypted: callers must fail closed.
+    async fn get_admin_totp(&self, token_hash: &str) -> Result<Option<AdminTotp>, String>;
+
+    /// Store a fresh, unconfirmed secret (encrypted), replacing an earlier
+    /// unconfirmed one. Returns false and changes nothing if already confirmed.
+    async fn begin_admin_totp(&self, token_hash: &str, secret_b32: &str) -> Result<bool, String>;
+
+    /// Atomically confirm enrolment: sets confirmed, records the accepted
+    /// step and recovery salt, replaces the recovery code hashes. False if
+    /// there is no unconfirmed row.
+    async fn confirm_admin_totp(
+        &self,
+        token_hash: &str,
+        step: i64,
+        recovery_salt: &str,
+        recovery_hashes: &[String],
+    ) -> Result<bool, String>;
+
+    /// Atomic replay guard: set `last_used_step = step` only if it is greater
+    /// than the stored one (confirmed rows only). False = step already used.
+    async fn advance_admin_totp_step(&self, token_hash: &str, step: i64) -> Result<bool, String>;
+
+    /// Atomically delete one recovery code hash; true when it existed (single use).
+    async fn consume_admin_recovery_code(
+        &self,
+        token_hash: &str,
+        code_hash: &str,
+    ) -> Result<bool, String>;
+
+    /// Offline reset: delete the TOTP state of every admin whose token-id hash
+    /// starts with `hash_prefix` (hex, at least 8 chars). Returns rows removed.
+    async fn reset_admin_totp(&self, hash_prefix: &str) -> Result<usize, String>;
 }
 
 /// Semantic search database operations.

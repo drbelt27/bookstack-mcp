@@ -50,6 +50,9 @@ crates/
     src/admin.css        The one admin stylesheet (tokens on :root, light/dark)
     src/status_ui.rs     /status body (summary + job tables)
     src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
+    src/admin_2fa.rs     TOTP second factor for the /settings login (BSMCP_ADMIN_2FA):
+                         RFC 6238, enrolment + QR, recovery codes, pending logins,
+                         POST /settings re-auth, `admin-2fa reset` offline CLI
     src/login_guard.rs   Per-IP login rate limit + backoff, client-IP resolution
                          (BSMCP_TRUSTED_PROXIES), /settings kill switch + allowlist,
                          secret-free login audit events

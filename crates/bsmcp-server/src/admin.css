@@ -106,10 +106,14 @@ progress.p-failed::-moz-progress-bar { background: var(--danger); }
 /* Forms. */
 label { font-weight: 600; }
 input, textarea, button { font: inherit; color: var(--ink); }
-input[type="number"], textarea {
+input[type="number"], input[type="text"], textarea {
   background: var(--bg); border: 1px solid var(--ink-2); border-radius: 2px; padding: 0.4rem 0.5rem;
 }
 input[type="number"] { width: 6rem; font-variant-numeric: tabular-nums; text-align: right; }
+input[type="text"] { width: 100%; max-width: 20rem; font-family: var(--mono); letter-spacing: 0.05em; }
+/* 2FA enrolment (issue #45): white tile keeps the QR scannable in dark mode. */
+.qr { display: block; background: #fff; padding: 0.5rem; margin: 0.75rem 0; max-width: 100%; height: auto; }
+.codes { font-family: var(--mono); columns: 2; max-width: 24rem; padding-left: 1.5rem; }
 textarea { width: 100%; max-width: 44rem; min-height: 9rem; font-family: var(--mono); font-size: 0.875rem; }
 ::placeholder { color: var(--ink-2); opacity: 1; }
 button {
