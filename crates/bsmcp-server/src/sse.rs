@@ -1018,6 +1018,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_is_limited_per_ip() {
+        let (state, _) = counting_state().await;
+        let call = |ip: &'static str| {
+            let state = state.clone();
+            async move {
+                crate::oauth::handle_register(
+                    State(state),
+                    axum::extract::ConnectInfo(std::net::SocketAddr::new(ip.parse().unwrap(), 1)),
+                    HeaderMap::new(),
+                    "{}".to_string(),
+                )
+                .await
+                .status()
+            }
+        };
+        for _ in 0..10 {
+            assert_eq!(call("203.0.113.1").await, StatusCode::CREATED);
+        }
+        assert_eq!(call("203.0.113.1").await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(call("203.0.113.2").await, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn backend_unavailable_does_not_count_as_a_failed_login() {
+        let app = axum::Router::new().route(
+            "/api/books",
+            axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut state, _) = counting_state().await;
+        state.backend = BackendConfig::new(BackendKind::BookStack, &base, None);
+        for _ in 0..(crate::login_guard::FAIL_THRESHOLD + 3) {
+            let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
+            assert_ne!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    #[tokio::test]
     async fn disabled_or_restricted_settings_flow_is_refused() {
         let (mut state, _) = counting_state().await;
         state.net =

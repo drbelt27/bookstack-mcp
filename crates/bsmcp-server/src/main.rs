@@ -900,7 +900,8 @@ async fn handle_status(
     if !bearer_ok && !cookie_ok {
         return (
             StatusCode::UNAUTHORIZED,
-            Html(r#"<html><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#e2e8f0;"><h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token or sign in via <a href="/settings" style="color:#3498db;">/settings</a> first.</p></body></html>"#.to_string()),
+            Html(format!(r#"<html><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#e2e8f0;"><h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token{}.</p></body></html>"#,
+                if state.net.settings_enabled() { r##" or sign in via <a href="/settings" style="color:#3498db;">/settings</a> first"## } else { "" })),
         ).into_response();
     }
 
@@ -1118,5 +1119,96 @@ async fn run_migration(args: &[String]) {
             eprintln!("\nMigration failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// Serve `/settings` (behind `settings_ip_gate`) and `/status` echoing
+    /// whether a Cookie header arrived (behind `settings_cookie_gate`), with
+    /// the given net config, and return the base URL. The client is
+    /// 127.0.0.1.
+    async fn serve(net: login_guard::NetConfig) -> String {
+        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
+            &std::env::temp_dir().join(format!("bsmcp-gate-{}.db", uuid::Uuid::new_v4())),
+            "test-encryption-key-thirty-two-chars-long",
+        ));
+        let mut state = sse::AppState::new(
+            BackendConfig::new(
+                bsmcp_common::backend::BackendKind::BookStack,
+                "http://127.0.0.1:1",
+                None,
+            ),
+            db.clone(),
+            db,
+            Vec::new(),
+            None,
+            PathBuf::new(),
+            None,
+            Arc::new(TimezoneConfig::from_env()),
+            5,
+        );
+        state.net = Arc::new(net);
+        let settings = Router::new()
+            .route("/settings", get(|| async { "settings" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                settings_ip_gate,
+            ));
+        let status = Router::new()
+            .route(
+                "/status",
+                get(|h: HeaderMap| async move { h.contains_key(header::COOKIE).to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                settings_cookie_gate,
+            ));
+        let app = settings.merge(status).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        base
+    }
+
+    async fn fetch(base: &str, path: &str) -> (u16, String) {
+        let r = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .header("cookie", "settings_session=abc")
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn settings_route_allows_listed_ip_and_denies_others() {
+        let ok = serve(login_guard::NetConfig::from_vars(None, None, Some("127.0.0.0/8")).unwrap())
+            .await;
+        assert_eq!(fetch(&ok, "/settings").await.0, 200);
+        let denied =
+            serve(login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap()).await;
+        assert_eq!(fetch(&denied, "/settings").await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn status_cookie_is_stripped_unless_settings_allowed_for_this_ip() {
+        let allowed = serve(login_guard::NetConfig::default()).await;
+        assert_eq!(fetch(&allowed, "/status").await, (200, "true".into()));
+        let denied =
+            serve(login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap()).await;
+        assert_eq!(fetch(&denied, "/status").await, (200, "false".into()));
+        let disabled =
+            serve(login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap()).await;
+        assert_eq!(fetch(&disabled, "/status").await, (200, "false".into()));
     }
 }

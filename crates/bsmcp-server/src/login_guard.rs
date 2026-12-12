@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -21,7 +22,7 @@ use sha2::{Digest, Sha256};
 /// Max attempts (any outcome) per IP per minute.
 const WINDOW: Duration = Duration::from_secs(60);
 /// Consecutive failures before the first block.
-const FAIL_THRESHOLD: u32 = 5;
+pub(crate) const FAIL_THRESHOLD: u32 = 5;
 /// First block length; doubles per further failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
 const BACKOFF_CAP: Duration = Duration::from_secs(15 * 60);
@@ -91,12 +92,23 @@ impl Cidr {
     }
 }
 
+/// A blank/whitespace value is treated as unset (empty list). A non-blank
+/// value that yields no entries (e.g. `,`) is an error: it was meant to
+/// restrict something, so silently allowing everyone would fail open.
 fn parse_list(raw: &str, var: &str) -> Result<Vec<Cidr>, String> {
-    raw.split(',')
+    if raw.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let list = raw
+        .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| Cidr::parse(s).map_err(|e| format!("{var}: {e}")))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if list.is_empty() {
+        return Err(format!("{var}: no valid entries in '{raw}'"));
+    }
+    Ok(list)
 }
 
 /// Network-facing security config, resolved once at startup.
@@ -105,6 +117,7 @@ pub struct NetConfig {
     trusted_proxies: Vec<Cidr>,
     settings_enabled: bool,
     settings_allowed: Vec<Cidr>,
+    proxy_warned: Arc<AtomicBool>,
 }
 
 impl Default for NetConfig {
@@ -114,6 +127,7 @@ impl Default for NetConfig {
             trusted_proxies: vec![],
             settings_enabled: true,
             settings_allowed: vec![],
+            proxy_warned: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -143,15 +157,31 @@ impl NetConfig {
                 settings_allowed_ips.unwrap_or(""),
                 "BSMCP_SETTINGS_ALLOWED_IPS",
             )?,
+            proxy_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    /// Non-UTF-8 values are an error, not "unset". Blank values count as
+    /// unset and are logged so the operator sees it.
     pub fn from_env() -> Result<Self, String> {
-        let get = |k| std::env::var(k).ok();
+        let get = |k: &str| -> Result<Option<String>, String> {
+            match std::env::var_os(k) {
+                None => Ok(None),
+                Some(v) => {
+                    let v = v
+                        .into_string()
+                        .map_err(|_| format!("{k}: not valid UTF-8"))?;
+                    if v.trim().is_empty() {
+                        tracing::info!(var = k, "net_config_blank_value_treated_as_unset");
+                    }
+                    Ok(Some(v))
+                }
+            }
+        };
         Self::from_vars(
-            get("BSMCP_TRUSTED_PROXIES").as_deref(),
-            get("BSMCP_SETTINGS_ENABLED").as_deref(),
-            get("BSMCP_SETTINGS_ALLOWED_IPS").as_deref(),
+            get("BSMCP_TRUSTED_PROXIES")?.as_deref(),
+            get("BSMCP_SETTINGS_ENABLED")?.as_deref(),
+            get("BSMCP_SETTINGS_ALLOWED_IPS")?.as_deref(),
         )
     }
 
@@ -161,11 +191,12 @@ impl NetConfig {
 
     /// Socket peer, unless the peer is a trusted proxy: then the right-most
     /// `X-Forwarded-For` hop that is not itself trusted. The left-most entry
-    /// is client-controlled and never used. An unparsable hop stops the walk
-    /// (fail closed to the last good address).
+    /// is client-controlled and never used. An unparsable hop from a trusted
+    /// proxy yields [`UNRESOLVED`] (own rate-limit bucket, never allowlisted).
     pub fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
         let mut current = normalize(peer);
         if !self.is_trusted(current) {
+            self.note_unconfigured_proxy(current, headers);
             return current;
         }
         let xff = headers
@@ -174,9 +205,12 @@ impl NetConfig {
             .filter_map(|v| v.to_str().ok())
             .collect::<Vec<_>>()
             .join(",");
+        if xff.trim().is_empty() {
+            return current; // direct hit on the proxy, no forwarded client
+        }
         for hop in xff.rsplit(',') {
-            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
-                break;
+            let Some(ip) = parse_hop(hop) else {
+                return UNRESOLVED;
             };
             current = normalize(ip);
             if !self.is_trusted(current) {
@@ -186,13 +220,52 @@ impl NetConfig {
         current
     }
 
+    /// One-time WARN when a private/loopback peer sends `X-Forwarded-For` but
+    /// no trusted proxies are configured: the usual sign of a proxy in front
+    /// whose users all share one rate-limit bucket. Returns true when it fired.
+    fn note_unconfigured_proxy(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
+        if !self.trusted_proxies.is_empty()
+            || !headers.contains_key("x-forwarded-for")
+            || !is_private(peer)
+            || self.proxy_warned.swap(true, Ordering::Relaxed)
+        {
+            return false;
+        }
+        tracing::warn!(
+            peer = %peer,
+            "x_forwarded_for_from_private_peer_but_BSMCP_TRUSTED_PROXIES_unset: all clients behind this proxy share one login rate-limit bucket"
+        );
+        true
+    }
+
     pub fn settings_enabled(&self) -> bool {
         self.settings_enabled
     }
 
-    /// Empty allowlist = everyone allowed (default).
+    /// Empty allowlist = everyone allowed (default). An unresolved client
+    /// address is never allowed when an allowlist is set.
     pub fn settings_ip_allowed(&self, ip: IpAddr) -> bool {
-        self.settings_allowed.is_empty() || self.settings_allowed.iter().any(|c| c.contains(ip))
+        self.settings_allowed.is_empty()
+            || (ip != UNRESOLVED && self.settings_allowed.iter().any(|c| c.contains(ip)))
+    }
+}
+
+/// Stand-in for "a trusted proxy sent an unusable X-Forwarded-For".
+pub const UNRESOLVED: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+/// `1.2.3.4`, `1.2.3.4:80`, `::1`, `[::1]`, `[::1]:80`.
+fn parse_hop(h: &str) -> Option<IpAddr> {
+    let h = h.trim();
+    h.parse::<IpAddr>()
+        .ok()
+        .or_else(|| h.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| h.strip_prefix('[')?.strip_suffix(']')?.parse().ok())
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match normalize(ip) {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
 }
 
@@ -209,8 +282,25 @@ struct Entry {
     window_start: Instant,
     count: u32,
     fails: u32,
+    last_fail: Option<Instant>,
     blocked_until: Option<Instant>,
     last_seen: Instant,
+}
+
+impl Entry {
+    /// Forget old failures: a slow trickle (one bad login per BACKOFF_CAP)
+    /// must not keep an IP -- or everyone behind a shared proxy -- blocked.
+    fn decay(&mut self, now: Instant) {
+        let blocked = self.blocked_until.is_some_and(|u| u > now);
+        if !blocked
+            && self
+                .last_fail
+                .is_some_and(|t| now.saturating_duration_since(t) >= BACKOFF_CAP)
+        {
+            self.fails = 0;
+            self.last_fail = None;
+        }
+    }
 }
 
 /// Per-IP attempt limiter with failure backoff. Bounded; no global ceiling.
@@ -244,10 +334,12 @@ impl LoginGuard {
             window_start: now,
             count: 0,
             fails: 0,
+            last_fail: None,
             blocked_until: None,
             last_seen: now,
         });
         e.last_seen = now;
+        e.decay(now);
         if let Some(until) = e.blocked_until {
             if until > now {
                 return Err(until - now);
@@ -270,7 +362,9 @@ impl LoginGuard {
     pub fn record_failure(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let e = map.get_mut(&bucket(ip))?;
+        e.decay(now);
         e.fails = e.fails.saturating_add(1);
+        e.last_fail = Some(now);
         if e.fails < FAIL_THRESHOLD {
             return None;
         }
@@ -447,10 +541,10 @@ mod tests {
             n.client_ip(ip("10.0.0.2"), &HeaderMap::new()),
             ip("10.0.0.2")
         );
-        // Garbage hop -> fail closed to last good address.
+        // Garbage hop from a trusted peer -> unresolved, not the proxy's IP.
         assert_eq!(
             n.client_ip(ip("10.0.0.2"), &xff("1.2.3.4, nope")),
-            ip("10.0.0.2")
+            UNRESOLVED
         );
     }
 
@@ -477,6 +571,99 @@ mod tests {
             );
         }
         assert!(NetConfig::from_vars(None, Some("maybe"), None).is_err());
+    }
+
+    #[test]
+    fn blank_allowlist_is_unset_but_entryless_value_is_an_error() {
+        for blank in ["", "  "] {
+            let n = NetConfig::from_vars(Some(blank), None, Some(blank)).unwrap();
+            assert!(n.settings_ip_allowed(ip("8.8.8.8")), "blank = unset");
+        }
+        for bad in [",", " , ,"] {
+            assert!(
+                NetConfig::from_vars(None, None, Some(bad)).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                NetConfig::from_vars(Some(bad), None, None).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_client_is_never_allowlisted_and_has_own_bucket() {
+        let n =
+            NetConfig::from_vars(Some("10.0.0.0/8"), None, Some("10.0.0.0/8,0.0.0.0/0")).unwrap();
+        let got = n.client_ip(ip("10.0.0.2"), &xff("nope"));
+        assert_eq!(got, UNRESOLVED);
+        assert!(!n.settings_ip_allowed(got));
+        assert_ne!(bucket(got), bucket(ip("10.0.0.2")));
+        assert!(n.settings_ip_allowed(ip("10.0.0.2")));
+    }
+
+    #[test]
+    fn xff_hops_accept_port_and_bracket_forms_and_multiple_headers() {
+        let n = NetConfig::from_vars(Some("10.0.0.0/8"), None, None).unwrap();
+        assert_eq!(
+            n.client_ip(ip("10.0.0.2"), &xff("198.51.100.4:5555")),
+            ip("198.51.100.4")
+        );
+        assert_eq!(
+            n.client_ip(ip("10.0.0.2"), &xff("[2001:db8::1]:443")),
+            ip("2001:db8::1")
+        );
+        assert_eq!(
+            n.client_ip(ip("10.0.0.2"), &xff("[2001:db8::1]")),
+            ip("2001:db8::1")
+        );
+        // Two header lines are joined in order; right-most untrusted wins.
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.4, 10.9.9.9"),
+        );
+        assert_eq!(n.client_ip(ip("10.0.0.2"), &h), ip("198.51.100.4"));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_shares_the_ipv4_bucket() {
+        let g = LoginGuard::new(1);
+        let now = Instant::now();
+        assert!(g.check(ip("203.0.113.5"), now).is_ok());
+        assert!(g.check(ip("::ffff:203.0.113.5"), now).is_err());
+    }
+
+    #[test]
+    fn failures_decay_so_a_slow_trickle_cannot_keep_a_block_alive() {
+        let g = LoginGuard::new(1000);
+        let a = ip("198.51.100.9");
+        let now = Instant::now();
+        for _ in 0..FAIL_THRESHOLD {
+            g.check(a, now).unwrap();
+            g.record_failure(a, now);
+        }
+        assert!(g.check(a, now).is_err());
+        // One bad login every BACKOFF_CAP: counter resets, no block, no doubling.
+        let mut t = now;
+        for _ in 0..3 {
+            t += BACKOFF_CAP + Duration::from_secs(1);
+            g.check(a, t).unwrap();
+            assert_eq!(g.record_failure(a, t), None);
+        }
+        assert!(g.check(a, t).is_ok());
+    }
+
+    #[test]
+    fn warns_once_for_private_peer_with_xff_and_no_trusted_proxies() {
+        let n = NetConfig::default();
+        assert!(!n.note_unconfigured_proxy(ip("10.0.0.2"), &HeaderMap::new()));
+        assert!(!n.note_unconfigured_proxy(ip("203.0.113.1"), &xff("1.1.1.1")));
+        assert!(n.note_unconfigured_proxy(ip("10.0.0.2"), &xff("1.1.1.1")));
+        assert!(!n.note_unconfigured_proxy(ip("10.0.0.2"), &xff("1.1.1.1")));
+        let configured = NetConfig::from_vars(Some("10.0.0.0/8"), None, None).unwrap();
+        assert!(!configured.note_unconfigured_proxy(ip("192.168.0.1"), &xff("1.1.1.1")));
     }
 
     #[test]
@@ -537,5 +724,10 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("TOKEN-ID-SENTINEL"), "{out}");
+        assert!(out.contains("token_ref="), "{out}");
+        assert!(
+            !out.contains("token_ref= "),
+            "token_ref must be non-empty: {out}"
+        );
     }
 }
