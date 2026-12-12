@@ -14,6 +14,7 @@ mod stats;
 mod status_system;
 mod status_ui;
 mod stdio;
+mod update_check;
 mod webhook_health;
 
 use std::env;
@@ -308,6 +309,7 @@ async fn main() {
     state.spawn_cleanup();
     state.spawn_backup();
     settings_ui::spawn_settings_cleanup(state.settings_sessions.clone());
+    update_check::spawn();
 
     let mut app = Router::new()
         // Streamable HTTP endpoint per the MCP spec; `/mcp/sse` stays for existing clients.
