@@ -518,6 +518,39 @@ fn with_cookie(mut r: Response, cookie: &str) -> Response {
 
 // --- login integration ---
 
+/// With 2FA on the dashboard is admin-only: a valid but non-admin token gets no
+/// pending login, no enrolment row and no settings session. Unknown (backend
+/// unreachable) fails closed. `None` = admin, carry on.
+async fn require_admin(
+    state: &AppState,
+    ip: IpAddr,
+    token_id: &str,
+    token_secret: &str,
+) -> Option<Response> {
+    let feat = Features::of(state);
+    match state
+        .backend_client(token_id, token_secret)
+        .is_admin()
+        .await
+    {
+        Ok(true) => None,
+        Ok(false) => {
+            audit("settings-2fa", "denied", "not_admin", ip, Some(token_id));
+            Some(notice(
+                StatusCode::FORBIDDEN,
+                feat,
+                "Admin only",
+                "<p>This dashboard is for BookStack administrators.</p>",
+            ))
+        }
+        Err(_) => {
+            // The error text can carry backend URLs/bodies; log only the fact.
+            tracing::warn!("admin_2fa_admin_check_failed");
+            Some(unavailable(feat))
+        }
+    }
+}
+
 /// Called by `/authorize` once the first factor is valid. `None` = issue the
 /// session as before; `Some(r)` = respond with the second-factor step instead.
 pub(crate) async fn login_gate(
@@ -529,6 +562,9 @@ pub(crate) async fn login_gate(
     let feat = Features::of(state);
     if state.admin_2fa == Mode::Off {
         return None;
+    }
+    if let Some(deny) = require_admin(state, ip, token_id, token_secret).await {
+        return Some(deny);
     }
     let hash = hash_token_id(token_id);
     match state.db.get_admin_totp(&hash).await {
@@ -828,6 +864,9 @@ pub async fn handle_start(
     if state.admin_2fa == Mode::Off {
         return crate::admin_ui::forbidden(Features::of(&state));
     }
+    if let Some(deny) = require_admin(&state, ip, &token_id, &token_secret).await {
+        return deny;
+    }
     start_enrolment(&state, ip, &token_id, &token_secret).await
 }
 
@@ -1053,13 +1092,39 @@ mod tests {
 
     // --- stateful flow ---
 
+    /// Fake BookStack: `/api/users` is 200 for admins, 403 for tokens whose id
+    /// starts with `user-`. Must run inside a tokio runtime.
+    fn fake_bookstack() -> String {
+        let app = axum::Router::new().route(
+            "/api/users",
+            axum::routing::get(|h: HeaderMap| async move {
+                let auth = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+                if auth.is_some_and(|a| a.starts_with("Token user-")) {
+                    (StatusCode::FORBIDDEN, "{}")
+                } else {
+                    (StatusCode::OK, "{\"data\":[]}")
+                }
+            }),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        url
+    }
+
     fn new_state(mode: Mode) -> AppState {
+        new_state_at(mode, &fake_bookstack())
+    }
+
+    fn new_state_at(mode: Mode, bookstack_url: &str) -> AppState {
         let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
             &std::env::temp_dir().join(format!("bsmcp-2fa-{}.db", uuid::Uuid::new_v4())),
             "test-encryption-key-thirty-two-chars-long",
         ));
         let mut s = AppState::new(
-            BackendConfig::new(BackendKind::BookStack, "http://127.0.0.1:1", None),
+            BackendConfig::new(BackendKind::BookStack, bookstack_url, None),
             db.clone(),
             db,
             vec!["https://mcp.example.com".into()],
@@ -1407,6 +1472,73 @@ mod tests {
         )
         .await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn non_admin_token_cannot_enrol_log_in_or_get_a_session() {
+        for mode in [Mode::Optional, Mode::Required] {
+            let s = new_state(mode);
+            let r = login_gate(&s, ip("203.0.113.5"), "user-1", "sec")
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{mode:?}");
+            assert!(!r.headers().contains_key(header::SET_COOKIE));
+            assert!(
+                s.pending_2fa.0.lock().unwrap().is_empty(),
+                "no pending login"
+            );
+            assert!(s.settings_sessions.read().await.is_empty(), "no session");
+            let h = hash_token_id("user-1");
+            assert!(
+                s.db.get_admin_totp(&h).await.unwrap().is_none(),
+                "no 2FA row"
+            );
+            // Opt-in enrolment from an older (pre-2FA) session is refused too.
+            let sid = crate::settings_ui::issue_settings_session(
+                &s.settings_sessions,
+                "user-1",
+                "sec",
+                false,
+            )
+            .await;
+            let mut hd = post_headers();
+            hd.insert(
+                header::COOKIE,
+                format!("{}={sid}", crate::settings_ui::SETTINGS_COOKIE_NAME)
+                    .parse()
+                    .unwrap(),
+            );
+            let r = handle_start(State(s.clone()), peer("203.0.113.5"), hd).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            assert!(
+                s.db.get_admin_totp(&h).await.unwrap().is_none(),
+                "still no 2FA row"
+            );
+            // An admin is unaffected: enrolment page when required, plain login when optional.
+            let admin = login_gate(&s, ip("203.0.113.5"), "admin", "sec").await;
+            assert_eq!(admin.is_some(), mode == Mode::Required);
+        }
+        // With 2FA off, behaviour is unchanged (no gate at all).
+        let off = new_state(Mode::Off);
+        assert!(login_gate(&off, ip("203.0.113.5"), "user-1", "sec")
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn unreachable_backend_fails_closed_without_creating_state() {
+        let s = new_state_at(Mode::Required, "http://127.0.0.1:1");
+        let r = login_gate(&s, ip("203.0.113.5"), "admin", "sec")
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(s
+            .db
+            .get_admin_totp(&hash_token_id("admin"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(s.pending_2fa.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

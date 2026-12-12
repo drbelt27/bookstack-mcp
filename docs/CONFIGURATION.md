@@ -50,6 +50,7 @@
 | `optional` | normal login; opt in at `/settings/2fa` | OTP or recovery code required |
 | `required` | forced enrolment (no session until a code is confirmed) | OTP or recovery code required |
 
+- **Admin-only:** with `optional` or `required`, a valid BookStack token that is not an admin gets "Admin only" (403) at the settings login: no pending sign-in, no enrolment, no 2FA row, no settings session. If the admin check cannot be completed (BookStack unreachable) the login is refused (503), never skipped. With `off`, behaviour is unchanged.
 - **Enrolment:** QR code plus the base32 key as text (RFC 6238: SHA-1, 6 digits, 30 s). One valid code confirms it; then 10 single-use recovery codes are shown **once**. Abandoned enrolment leaves an unconfirmed row that enforces nothing.
 - **Verification:** +-1 step of clock skew; an accepted step (and anything older) is never accepted again, so a replayed code fails. Recovery codes work once.
 - **Saving settings:** with 2FA on and the admin enrolled, `POST /settings` needs a code unless this session passed one in the last 5 minutes (the form shows the field when needed).
