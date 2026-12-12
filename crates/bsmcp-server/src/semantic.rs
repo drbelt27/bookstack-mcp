@@ -1816,6 +1816,14 @@ impl SemanticState {
         self.db.list_jobs(recent).await
     }
 
+    /// Number of failed embed jobs still awaiting retry/closure.
+    pub async fn failed_open_embed_job_count(&self) -> usize {
+        self.db
+            .list_failed_open_embed_jobs()
+            .await
+            .map_or(0, |v| v.len())
+    }
+
     /// Cancel a pending or running embed job. Idempotent on terminal jobs.
     pub async fn cancel_embed_job(&self, job_id: i64) -> Result<(), String> {
         self.db.cancel_embed_job(job_id).await

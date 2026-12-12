@@ -267,11 +267,23 @@ async fn execute_tool(
 
             // The HTTP `filter_by_permission` fallback inside `sem.search`
             // enforces per-page access control via BookStack's API.
+            let started = std::time::Instant::now();
             let mut result = sem
                 .search(
                     &query, limit, threshold, hybrid, verbose, client, scope_arg, mode, rerank,
                 )
                 .await?;
+            // Numbers only: never the query (issue #47).
+            crate::stats::global().record(
+                crate::stats::now_secs(),
+                match (mode, rerank) {
+                    (crate::semantic::SearchMode::Precision, _) => crate::stats::Kind::Precision,
+                    (_, true) => crate::stats::Kind::Rerank,
+                    _ => crate::stats::Kind::Standard,
+                },
+                started.elapsed().as_millis() as u64,
+                result["results"].as_array().map_or(0, |r| r.len()),
+            );
             if let Some(stats) = result.get_mut("stats").and_then(|v| v.as_object_mut()) {
                 add_acl_warning(stats);
             }

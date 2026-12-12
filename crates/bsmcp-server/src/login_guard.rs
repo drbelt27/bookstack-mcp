@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -303,6 +303,15 @@ impl Entry {
 pub struct LoginGuard {
     max_per_window: u32,
     map: Mutex<HashMap<IpAddr, Entry>>,
+    failures_total: AtomicU64,
+}
+
+/// Counts only (no addresses) for the Statistics page.
+#[derive(Default, Debug, PartialEq)]
+pub struct GuardStats {
+    pub failures_total: u64,
+    pub blocked: usize,
+    pub failing: usize,
 }
 
 impl LoginGuard {
@@ -310,6 +319,19 @@ impl LoginGuard {
         Self {
             max_per_window,
             map: Mutex::new(HashMap::new()),
+            failures_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn stats(&self, now: Instant) -> GuardStats {
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        GuardStats {
+            failures_total: self.failures_total.load(Ordering::Relaxed),
+            blocked: map
+                .values()
+                .filter(|e| e.blocked_until.is_some_and(|u| u > now))
+                .count(),
+            failing: map.values().filter(|e| e.fails > 0).count(),
         }
     }
 
@@ -356,6 +378,7 @@ impl LoginGuard {
     /// Record a rejected credential. Returns the new block length if this
     /// failure started/extended a block.
     pub fn record_failure(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
+        self.failures_total.fetch_add(1, Ordering::Relaxed);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let e = map.get_mut(&bucket(ip))?;
         e.decay(now);
@@ -695,6 +718,25 @@ mod tests {
         fn make_writer(&'a self) -> Buf {
             self.clone()
         }
+    }
+
+    #[test]
+    fn stats_count_failures_and_blocked_buckets_without_addresses() {
+        let g = LoginGuard::new(100);
+        let now = Instant::now();
+        let a = ip("203.0.113.9");
+        for _ in 0..FAIL_THRESHOLD {
+            g.check(a, now).unwrap();
+            g.record_failure(a, now);
+        }
+        g.check(ip("203.0.113.10"), now).unwrap();
+        g.record_failure(ip("203.0.113.10"), now);
+        let s = g.stats(now);
+        assert_eq!(
+            (s.failures_total, s.blocked, s.failing),
+            (u64::from(FAIL_THRESHOLD) + 1, 1, 2)
+        );
+        assert_eq!(g.stats(now + BACKOFF_CAP).blocked, 0);
     }
 
     #[test]
