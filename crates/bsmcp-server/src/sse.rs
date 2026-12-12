@@ -86,6 +86,10 @@ pub struct AppState {
     pub known_urls: Vec<String>,
     pub authorize_guard: Arc<crate::login_guard::LoginGuard>,
     pub register_guard: Arc<crate::login_guard::LoginGuard>,
+    /// Admin TOTP (issue #45): mode, per-admin attempt limiter, pending logins.
+    pub admin_2fa: crate::admin_2fa::Mode,
+    pub admin_otp_guard: Arc<crate::login_guard::LoginGuard>,
+    pub pending_2fa: crate::admin_2fa::PendingStore,
     /// Trusted proxies + /settings gating; `main` overrides the default.
     pub net: Arc<crate::login_guard::NetConfig>,
     streamable_rate_limits: Arc<RwLock<HashMap<String, Arc<Mutex<RateLimit>>>>>,
@@ -181,6 +185,9 @@ impl AppState {
             known_urls,
             authorize_guard: Arc::new(crate::login_guard::LoginGuard::new(20)),
             register_guard: Arc::new(crate::login_guard::LoginGuard::new(10)),
+            admin_2fa: crate::admin_2fa::Mode::Off,
+            admin_otp_guard: Arc::new(crate::login_guard::LoginGuard::new(10)),
+            pending_2fa: crate::admin_2fa::PendingStore::default(),
             net: Arc::new(crate::login_guard::NetConfig::default()),
             streamable_rate_limits: Arc::new(RwLock::new(HashMap::new())),
             streamable_sessions: Arc::new(RwLock::new(HashMap::new())),

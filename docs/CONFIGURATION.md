@@ -37,7 +37,28 @@
 | `BSMCP_STRUCTURE_CACHE_TTL_SECS` | No | `60` | How long the `initialize` structure blurb is cached, per instance + API token. Without it every client connect re-enumerates the whole shelf tree (~1 API call per shelf). `0` disables caching. Tool responses are never cached, and a sweep that hit upstream errors is never cached. The cache is per process, so at N replicas expect the hit rate to divide by N. |
 | `BSMCP_TRUSTED_PROXIES` | No | unset | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted. Unset = the socket peer address is the client IP and `X-Forwarded-For` is ignored. Malformed entries stop startup. See [Login hardening](#login-hardening). |
 | `BSMCP_SETTINGS_ENABLED` | No | `true` | `false` removes `/settings` (404), the `/authorize?return_to=/settings` flow and the settings-cookie path on `/status`. Any other non-boolean value stops startup. |
+| `BSMCP_ADMIN_2FA` | No | `off` | `off`, `optional` or `required`: TOTP second factor for the `/settings` login. See [Admin two-factor](#admin-two-factor-totp). Any other value stops startup. |
 | `BSMCP_SETTINGS_ALLOWED_IPS` | No | unset (everyone) | Comma-separated IPs/CIDRs allowed to reach `/settings`, the settings login flow and the `/status` cookie path (others get 403; Bearer auth on `/status` is unaffected). Malformed entries stop startup. |
+
+### Admin two-factor (TOTP)
+
+`BSMCP_ADMIN_2FA=off|optional|required` (default `off`: behaviour unchanged, enrolled secrets are ignored). A malformed value stops startup without echoing it. The first factor stays the BookStack API token at `/authorize?return_to=/settings`; the second factor is checked before the settings-session cookie is issued, so a leaked API token alone no longer reaches `/settings`.
+
+| Mode | Not enrolled | Enrolled |
+|------|--------------|----------|
+| `off` | normal login | normal login |
+| `optional` | normal login; opt in at `/settings/2fa` | OTP or recovery code required |
+| `required` | forced enrolment (no session until a code is confirmed) | OTP or recovery code required |
+
+- **Enrolment:** QR code plus the base32 key as text (RFC 6238: SHA-1, 6 digits, 30 s). One valid code confirms it; then 10 single-use recovery codes are shown **once**. Abandoned enrolment leaves an unconfirmed row that enforces nothing.
+- **Verification:** +-1 step of clock skew; an accepted step (and anything older) is never accepted again, so a replayed code fails. Recovery codes work once.
+- **Saving settings:** with 2FA on and the admin enrolled, `POST /settings` needs a code unless this session passed one in the last 5 minutes (the form shows the field when needed).
+- **Limits:** wrong codes count against the per-IP limiter (shared with token attempts) **and** a per-admin limiter, with the same backoff (30 s doubling to 15 min). The code step is reachable only after a valid API token, so only a token holder can burn an admin's budget, and the backoff decays on its own. A pending sign-in also dies after 5 wrong codes.
+- **At rest:** the TOTP secret is AES-256-GCM encrypted with the key derived from `BSMCP_ENCRYPTION_KEY` (same mechanism as stored tokens); recovery codes are stored only as salted SHA-256 hashes. Secrets and codes are never logged; audit events (`login_audit`, flow `settings-2fa`) record enrol, success, failure, recovery-code use and reset by IP and a short token-id hash.
+- **CSP:** the enrolment page alone adds `img-src 'self'` (the QR is served as `image/svg+xml` from `/2fa/qr`, authenticated by the pending sign-in and the same client IP, `no-store`, 404 after confirmation). No `data:` images, no inline script or style.
+- **Limits of the design:** `optional` does not protect an admin who never enrols (an attacker with the token can enrol first); use `required`, and enrol right after switching it on. Cancel-job and diagnostics actions still rely on the settings session only; a fresh-OTP requirement for them is follow-up work.
+
+**Lost authenticator (runbook):** on the server host, run `bsmcp-server admin-2fa reset <hash-prefix>` (in Docker: `docker exec <container> bsmcp-server admin-2fa reset <hash-prefix>`). The prefix is at least 8 hex characters of the SHA-256 of the admin's token ID: the `token_ref` field of that admin's `login_audit` log lines, or `printf %s "$TOKEN_ID" | sha256sum`. It deletes the TOTP state and recovery codes for every admin matching the prefix, directly in the database; it is not reachable over HTTP. The admin then signs in with the API token alone (`optional`) or re-enrols (`required`).
 
 ### BookStack API request limits
 

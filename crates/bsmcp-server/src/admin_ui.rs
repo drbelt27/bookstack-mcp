@@ -44,6 +44,8 @@ const CSS: &str = include_str!("admin.css");
 
 const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
+const CSP_IMG: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -108,6 +110,17 @@ const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
 /// HTML response with the admin security headers.
 pub fn respond(status: StatusCode, html: String) -> Response {
     (status, SECURITY_HEADERS, Html(html)).into_response()
+}
+
+/// Like `respond`, but CSP also allows `img-src 'self'`. Only the 2FA
+/// enrolment page uses it (its QR is served from `/2fa/qr`); no `data:` images.
+pub fn respond_img(status: StatusCode, html: String) -> Response {
+    let mut r = respond(status, html);
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(CSP_IMG),
+    );
+    r
 }
 
 /// Redirect (303) with the admin security headers, notably `no-store`.

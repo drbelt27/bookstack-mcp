@@ -34,6 +34,8 @@ pub struct SettingsSession {
     pub token_id: String,
     pub token_secret: String,
     pub created_at: Instant,
+    /// When this session last passed a second factor (issue #45).
+    pub otp_at: Option<Instant>,
 }
 
 impl Drop for SettingsSession {
@@ -63,6 +65,7 @@ pub async fn issue_settings_session(
     store: &SettingsSessionStore,
     token_id: &str,
     token_secret: &str,
+    otp_verified: bool,
 ) -> String {
     let session_id = uuid::Uuid::new_v4().to_string();
     let mut sessions = store.write().await;
@@ -75,6 +78,7 @@ pub async fn issue_settings_session(
             token_id: token_id.to_string(),
             token_secret: token_secret.to_string(),
             created_at: Instant::now(),
+            otp_at: otp_verified.then(Instant::now),
         },
     );
     session_id
@@ -95,15 +99,39 @@ pub fn build_session_cookie(session_id: &str) -> String {
     )
 }
 
+fn cookie_session_id(headers: &HeaderMap) -> Option<&str> {
+    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
+    cookie_header
+        .split(';')
+        .map(str::trim)
+        .find_map(|kv| kv.strip_prefix(&format!("{}=", SETTINGS_COOKIE_NAME)))
+}
+
+/// True when the session passed a second factor within `REAUTH_WINDOW`.
+pub(crate) async fn otp_is_fresh(headers: &HeaderMap, store: &SettingsSessionStore) -> bool {
+    let Some(id) = cookie_session_id(headers) else {
+        return false;
+    };
+    let sessions = store.read().await;
+    sessions
+        .get(id)
+        .and_then(|s| s.otp_at)
+        .is_some_and(|t| t.elapsed() < crate::admin_2fa::REAUTH_WINDOW)
+}
+
+pub(crate) async fn mark_otp(headers: &HeaderMap, store: &SettingsSessionStore) {
+    if let Some(id) = cookie_session_id(headers) {
+        if let Some(s) = store.write().await.get_mut(id) {
+            s.otp_at = Some(Instant::now());
+        }
+    }
+}
+
 pub(crate) async fn resolve_session(
     headers: &HeaderMap,
     store: &SettingsSessionStore,
 ) -> Option<(String, String)> {
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
-    let session_id = cookie_header
-        .split(';')
-        .map(str::trim)
-        .find_map(|kv| kv.strip_prefix(&format!("{}=", SETTINGS_COOKIE_NAME)))?;
+    let session_id = cookie_session_id(headers)?;
 
     let sessions = store.read().await;
     let session = sessions.get(session_id)?;
@@ -119,7 +147,7 @@ pub async fn has_valid_session(headers: &HeaderMap, store: &SettingsSessionStore
 
 // --- Handlers ---
 
-const AUTHORIZE_REDIRECT: &str = "/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings";
+pub(crate) const AUTHORIZE_REDIRECT: &str = "/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings";
 
 pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if resolve_session(&headers, &state.settings_sessions)
@@ -129,9 +157,10 @@ pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderM
         return redirect(AUTHORIZE_REDIRECT);
     }
     let globals = state.db.get_global_settings().await.unwrap_or_default();
+    let extra = crate::admin_2fa::settings_form_extra(&state, &headers).await;
     respond(
         StatusCode::OK,
-        render_settings_page(&globals, Features::of(&state)),
+        render_settings_page(&globals, Features::of(&state), &extra),
     )
 }
 
@@ -154,6 +183,9 @@ pub struct SettingsForm {
     pub cascade_stage4: Option<String>,
     #[serde(default)]
     pub kb_scopes_json: Option<String>,
+    /// Authenticator/recovery code, required to save when 2FA is on (issue #45).
+    #[serde(default)]
+    pub otp: Option<String>,
 }
 
 pub(crate) fn settings_post_origin_allowed(headers: &HeaderMap, known_urls: &[String]) -> bool {
@@ -170,6 +202,7 @@ pub(crate) fn settings_post_origin_allowed(headers: &HeaderMap, known_urls: &[St
 
 pub async fn handle_settings_post(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Form(form): Form<SettingsForm>,
 ) -> Response {
@@ -180,6 +213,13 @@ pub async fn handle_settings_post(
         Some(creds) => creds,
         None => return redirect(AUTHORIZE_REDIRECT),
     };
+
+    let ip = state.net.client_ip(peer.ip(), &headers);
+    if let Some(r) =
+        crate::admin_2fa::reauth_gate(&state, &headers, ip, &token_id, form.otp.as_deref()).await
+    {
+        return r;
+    }
 
     let token_id_hash = hash_token_id(&token_id);
 
@@ -290,7 +330,7 @@ fn error_response(msg: String, feat: Features) -> Response {
 
 // --- HTML rendering ---
 
-fn render_settings_page(g: &GlobalSettings, feat: Features) -> String {
+fn render_settings_page(g: &GlobalSettings, feat: Features, extra: &str) -> String {
     let d = CascadeMultipliers::default();
     let m = g.cascade_multipliers;
     let kb_scopes_json = if g.kb_scopes.is_empty() {
@@ -330,10 +370,11 @@ fn render_settings_page(g: &GlobalSettings, feat: Features) -> String {
 <p class="help">Named scope cuts that callers address by name via <code>semantic_search</code>'s <code>scopes</code> array. A JSON map of <code>name &rarr; {{ shelf_ids?, book_ids?, chapter_ids?, page_ids? }}</code>. An empty field clears the map. Example: <code>{{"policies": {{"book_ids": [12, 34]}}, "sops": {{"shelf_ids": [5]}}}}</code></p>
 <p><label for="kb_scopes_json">kb_scopes JSON</label></p>
 <textarea id="kb_scopes_json" name="kb_scopes_json" spellcheck="false" placeholder='{{"policies": {{"book_ids": [12, 34]}}}}'>{kb_scopes_json}</textarea>
-
+{extra}
 <div class="actions"><button type="submit">Save settings</button></div>
 </form>"#,
         kb_scopes_json = esc(&kb_scopes_json),
+        extra = extra,
     );
     page(Some("/settings"), feat, "Settings", "", &body)
 }
@@ -347,7 +388,7 @@ mod tests {
         let mut g = GlobalSettings::default();
         g.kb_scopes
             .insert("</textarea><script>x</script>".into(), ScopeDef::default());
-        let h = render_settings_page(&g, Features::ALL);
+        let h = render_settings_page(&g, Features::ALL, "");
         crate::admin_ui::test_util::assert_clean(&h);
         assert!(h.contains(r#"href="/settings" aria-current="page""#));
         assert!(h.contains("&lt;script&gt;"));
