@@ -24,6 +24,7 @@ use zeroize::Zeroize;
 
 use bsmcp_common::settings::{hash_token_id, CascadeMultipliers, GlobalSettings, ScopeDef};
 
+use crate::admin_ui::{esc, page, respond};
 use crate::sse::AppState;
 
 pub const SETTINGS_COOKIE_NAME: &str = "bsmcp_settings_session";
@@ -116,14 +117,6 @@ pub async fn has_valid_session(headers: &HeaderMap, store: &SettingsSessionStore
     resolve_session(headers, store).await.is_some()
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
-}
-
 // --- Handlers ---
 
 pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -134,7 +127,10 @@ pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderM
         return Redirect::to("/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings").into_response();
     }
     let globals = state.db.get_global_settings().await.unwrap_or_default();
-    Html(render_settings_page(&globals)).into_response()
+    respond(
+        StatusCode::OK,
+        render_settings_page(&globals, state.semantic.is_some()),
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -220,7 +216,10 @@ pub async fn handle_settings_post(
                 match serde_json::from_str::<std::collections::HashMap<String, ScopeDef>>(raw) {
                     Ok(map) => globals.kb_scopes = map,
                     Err(e) => {
-                        return error_response(format!("Failed to parse kb_scopes JSON: {e}"));
+                        return error_response(
+                            format!("Failed to parse kb_scopes JSON: {e}"),
+                            state.semantic.is_some(),
+                        );
                     }
                 }
             }
@@ -231,7 +230,10 @@ pub async fn handle_settings_post(
             .save_global_settings(&globals, &token_id_hash)
             .await
         {
-            return error_response(format!("Failed to save global settings: {e}"));
+            return error_response(
+                format!("Failed to save global settings: {e}"),
+                state.semantic.is_some(),
+            );
         }
     }
 
@@ -268,103 +270,89 @@ fn parse_optional_u32(v: &Option<String>) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
-fn error_response(msg: String) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Html(html_escape(&msg))).into_response()
+fn error_response(msg: String, semantic: bool) -> Response {
+    let body = format!(
+        r#"<h1>Settings not saved</h1><p class="bad">{}</p><p><a href="/settings">Back to settings</a></p>"#,
+        esc(&msg)
+    );
+    respond(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        page(Some("/settings"), semantic, "Error", "", &body),
+    )
 }
 
 // --- HTML rendering ---
 
-fn render_settings_page(g: &GlobalSettings) -> String {
-    let defaults = CascadeMultipliers::default();
+fn render_settings_page(g: &GlobalSettings, semantic: bool) -> String {
+    let d = CascadeMultipliers::default();
+    let m = g.cascade_multipliers;
     let kb_scopes_json = if g.kb_scopes.is_empty() {
         String::new()
     } else {
         serde_json::to_string_pretty(&g.kb_scopes).unwrap_or_default()
     };
-    format!(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>BookStack MCP Settings</title>
-<style>
-body {{ font-family: system-ui, sans-serif; max-width: 760px; margin: 2em auto; padding: 0 1em; color: #222; }}
-h1 {{ margin-bottom: 0.25em; }}
-h2 {{ margin-top: 2em; border-bottom: 1px solid #ddd; padding-bottom: 0.2em; }}
-.note {{ color: #666; font-size: 0.9em; }}
-label {{ display: block; margin: 0.8em 0 0.3em; font-weight: 600; }}
-input[type=number] {{ padding: 0.5em; box-sizing: border-box; font-family: inherit; width: 8em; }}
-input[type=text] {{ width: 100%; padding: 0.5em; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9em; }}
-textarea {{ width: 100%; min-height: 8em; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9em; padding: 0.5em; }}
-.help {{ font-size: 0.85em; color: #555; margin-top: 0.2em; }}
-.row {{ display: flex; gap: 1em; flex-wrap: wrap; }}
-.row > div {{ flex: 1 1 8em; }}
-button {{ margin-top: 1.5em; padding: 0.6em 1.2em; font-size: 1em; cursor: pointer; }}
-code {{ background: #f3f3f3; padding: 0.1em 0.3em; border-radius: 3px; }}
-</style>
-</head>
-<body>
-<h1>BookStack MCP Settings</h1>
-<p class="note">Admin-only global server config. Non-admin saves silently drop every field below.</p>
+    let stage = |n: u8, what: &str, cur: u32, def: u32| {
+        format!(
+            r#"<tr><th scope="row"><label for="cascade_stage{n}">Stage {n}</label></th><td>{what}</td><td class="num">{def}</td><td class="num"><input type="number" id="cascade_stage{n}" name="cascade_stage{n}" min="1" value="{cur}" placeholder="{def}"></td></tr>"#
+        )
+    };
+    let stages = [
+        stage(1, "Vector candidates", m.stage1, d.stage1),
+        stage(2, "After keyword stage", m.stage2, d.stage2),
+        stage(3, "After blanket and ACL stage", m.stage3, d.stage3),
+        stage(4, "After cross-encoder", m.stage4, d.stage4),
+    ]
+    .concat();
+    let body = format!(
+        r#"<h1>Settings</h1>
+<p class="lede">Admin-only global server config. Non-admin saves silently drop every field below.</p>
 <form method="post" action="/settings">
-  <h2>Index worker</h2>
-  <p class="help">
-    The full walk crawls <strong>every shelf the index token can see</strong>,
-    unconditionally (issue #122). Scope queries at the call site via
-    <code>semantic_search</code>'s <code>shelf_ids</code> /
-    <code>book_ids</code> / <code>chapter_ids</code> / <code>page_ids</code> /
-    <code>scopes</code> params (issue #80) — no global indexed-shelves cut to
-    configure here.
-  </p>
+<h2>Index worker</h2>
+<p class="help">The full walk crawls <strong>every shelf the index token can see</strong>, unconditionally (issue #122). Scope queries at the call site via <code>semantic_search</code>'s <code>shelf_ids</code> / <code>book_ids</code> / <code>chapter_ids</code> / <code>page_ids</code> / <code>scopes</code> params (issue #80). There is no global indexed-shelves cut to configure here.</p>
 
-  <h2>Semantic search — precision cascade (issue #80)</h2>
-  <p class="help">
-    Per-stage pool-size multipliers for the precision-mode cascade. The caller's
-    <code>limit</code> (<em>N</em>) is multiplied at each input boundary: stage 1 sees
-    <em>N × stage1</em> candidates, narrowed to <em>N × stage2</em> by the keyword stage,
-    then <em>N × stage3</em> by the blanket + ACL stage, then <em>N × stage4</em> (= N when
-    stage4 is 1) by the cross-encoder. Must form a non-increasing cascade
-    (stage1 ≥ stage2 ≥ stage3 ≥ stage4 ≥ 1) — invalid configs fall back to defaults.
-    Boot-time env overrides: <code>BSMCP_CASCADE_STAGE{{1,2,3,4}}_MULT</code>.
-  </p>
-  <div class="row">
-    <div><label>stage1 <input type="number" name="cascade_stage1" min="1" value="{cascade_stage1}" placeholder="{cascade_default_stage1}"></label></div>
-    <div><label>stage2 <input type="number" name="cascade_stage2" min="1" value="{cascade_stage2}" placeholder="{cascade_default_stage2}"></label></div>
-    <div><label>stage3 <input type="number" name="cascade_stage3" min="1" value="{cascade_stage3}" placeholder="{cascade_default_stage3}"></label></div>
-    <div><label>stage4 <input type="number" name="cascade_stage4" min="1" value="{cascade_stage4}" placeholder="{cascade_default_stage4}"></label></div>
-  </div>
-  <p class="help">Defaults: {cascade_default_stage1} / {cascade_default_stage2} / {cascade_default_stage3} / {cascade_default_stage4}. Blank input keeps the current value.</p>
+<h2>Semantic search: precision cascade</h2>
+<p class="help">Per-stage pool-size multipliers for precision mode. The caller's <code>limit</code> (<em>N</em>) is multiplied at each stage boundary, so stage 1 sees <em>N &times; stage1</em> candidates. The cascade must not increase (stage1 &ge; stage2 &ge; stage3 &ge; stage4 &ge; 1); an invalid config falls back to defaults. A blank input keeps the current value. Boot-time env overrides: <code>BSMCP_CASCADE_STAGE{{1,2,3,4}}_MULT</code>.</p>
+<div class="scroll">
+<table>
+<thead><tr><th scope="col">Stage</th><th scope="col">Pool</th><th scope="col" class="num">Default</th><th scope="col" class="num">Multiplier</th></tr></thead>
+<tbody>{stages}</tbody>
+</table>
+</div>
 
-  <h2>Semantic search — named scopes (kb_scopes)</h2>
-  <p class="help">
-    Named scope cuts that callers can address by name via
-    <code>semantic_search</code>'s <code>scopes</code> array. JSON map of
-    <code>name → {{ shelf_ids?, book_ids?, chapter_ids?, page_ids? }}</code>.
-    Empty textarea clears the map. Example:
-    <code>{{"policies": {{"book_ids": [12, 34]}}, "sops": {{"shelf_ids": [5]}}}}</code>
-  </p>
-  <label>kb_scopes JSON</label>
-  <textarea name="kb_scopes_json" placeholder='{{"policies": {{"book_ids": [12, 34]}}}}'>{kb_scopes_json}</textarea>
+<h2>Semantic search: named scopes</h2>
+<p class="help">Named scope cuts that callers address by name via <code>semantic_search</code>'s <code>scopes</code> array. A JSON map of <code>name &rarr; {{ shelf_ids?, book_ids?, chapter_ids?, page_ids? }}</code>. An empty field clears the map. Example: <code>{{"policies": {{"book_ids": [12, 34]}}, "sops": {{"shelf_ids": [5]}}}}</code></p>
+<p><label for="kb_scopes_json">kb_scopes JSON</label></p>
+<textarea id="kb_scopes_json" name="kb_scopes_json" spellcheck="false" placeholder='{{"policies": {{"book_ids": [12, 34]}}}}'>{kb_scopes_json}</textarea>
 
-  <button type="submit">Save</button>
-</form>
-</body>
-</html>"#,
-        cascade_stage1 = g.cascade_multipliers.stage1,
-        cascade_stage2 = g.cascade_multipliers.stage2,
-        cascade_stage3 = g.cascade_multipliers.stage3,
-        cascade_stage4 = g.cascade_multipliers.stage4,
-        cascade_default_stage1 = defaults.stage1,
-        cascade_default_stage2 = defaults.stage2,
-        cascade_default_stage3 = defaults.stage3,
-        cascade_default_stage4 = defaults.stage4,
-        kb_scopes_json = html_escape(&kb_scopes_json),
-    )
+<div class="actions"><button type="submit">Save settings</button></div>
+</form>"#,
+        kb_scopes_json = esc(&kb_scopes_json),
+    );
+    page(Some("/settings"), semantic, "Settings", "", &body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_page_is_clean_marks_current_and_escapes_scope_names() {
+        let mut g = GlobalSettings::default();
+        g.kb_scopes
+            .insert("</textarea><script>x</script>".into(), ScopeDef::default());
+        let h = render_settings_page(&g, true);
+        crate::admin_ui::test_util::assert_clean(&h);
+        assert!(h.contains(r#"href="/settings" aria-current="page""#));
+        assert!(h.contains("&lt;script&gt;"));
+        assert!(h.contains(r#"for="cascade_stage1""#));
+    }
+
+    #[test]
+    fn settings_error_page_escapes_message() {
+        let r = error_response("<script>alert(1)</script>".into(), true);
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(r.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    }
 
     #[test]
     fn settings_post_without_known_urls_requires_same_origin() {

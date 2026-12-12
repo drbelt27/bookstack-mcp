@@ -1,0 +1,134 @@
+/* Admin shell. Tokens first; see DESIGN.md. No script, no web fonts. */
+:root {
+  color-scheme: light dark;
+  --bg: #f6f5f1;
+  --side: #ecebe4;
+  --ink: #1b1d1c;
+  --ink-2: #53585a;
+  --line: #d3d1c7;
+  --accent: #0b6e5f;
+  --on-accent: #ffffff;
+  --danger: #b42318;
+  --warn: #8a5a00;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141716;
+    --side: #1b1f1e;
+    --ink: #e7e9e6;
+    --ink-2: #a3aaa6;
+    --line: #333a38;
+    --accent: #52c7b0;
+    --on-accent: #0b1210;
+    --danger: #ff8a80;
+    --warn: #e8b04b;
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 0.9375rem/1.5 var(--sans);
+  caret-color: var(--accent);
+}
+::selection { background: var(--accent); color: var(--on-accent); }
+a { color: var(--accent); text-underline-offset: 0.2em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code, .mono { font-family: var(--mono); font-size: 0.875em; }
+code { background: var(--side); padding: 0.05em 0.3em; border-radius: 2px; }
+
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; left: -999px; top: 0; padding: 0.5rem 0.75rem; background: var(--accent); color: var(--on-accent); }
+.skip:focus { left: 0; z-index: 10; }
+
+/* Shell: fixed left navigation, scrolling content. */
+.shell { display: grid; grid-template-columns: 13rem minmax(0, 1fr); min-height: 100vh; }
+.side {
+  position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  background: var(--side); border-right: 1px solid var(--line);
+  padding: 1.25rem 0;
+}
+.brand { margin: 0 1.25rem 1.25rem; font-weight: 600; line-height: 1.25; }
+.brand small { display: block; font-weight: 400; color: var(--ink-2); }
+.side ul { list-style: none; margin: 0; padding: 0; }
+.side a {
+  display: block; padding: 0.45rem 1.25rem;
+  color: var(--ink); text-decoration: none;
+}
+.side a:hover { background: var(--bg); }
+.side a[aria-current="page"] { background: var(--bg); color: var(--accent); font-weight: 600; }
+.side a:focus-visible { outline-offset: -2px; }
+
+main { padding: 1.75rem 2rem 4rem; max-width: 62rem; }
+h1 { margin: 0 0 0.25rem; font-size: 1.375rem; line-height: 1.25; font-weight: 600; }
+h2 { margin: 2.25rem 0 0.5rem; padding-top: 1rem; border-top: 1px solid var(--line); font-size: 1rem; font-weight: 600; }
+h1 + .lede, .lede { margin: 0 0 1rem; color: var(--ink-2); max-width: 65ch; }
+p, .help { max-width: 65ch; }
+.help { color: var(--ink-2); font-size: 0.875rem; margin: 0.25rem 0 0.75rem; }
+.muted { color: var(--ink-2); }
+
+/* Tables: the main reading surface. */
+.scroll { overflow-x: auto; }
+.scroll:focus-visible { outline-offset: -2px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 0.45rem 0.75rem 0.45rem 0; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+thead th { color: var(--ink-2); font-size: 0.8125rem; font-weight: 600; white-space: nowrap; }
+tbody th { font-weight: 400; }
+.num { text-align: right; padding-right: 0; }
+td.num, th.num { padding-left: 0.75rem; white-space: nowrap; }
+.kv th { width: 16rem; color: var(--ink-2); }
+.dim { opacity: 0.6; }
+
+/* Status text. Meaning is in the word; colour only reinforces it. */
+.st { font-weight: 600; font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }
+.st-running, .st-succeeded { color: var(--accent); }
+.st-failed, .bad { color: var(--danger); }
+.st-pending, .st-cancelled, .st-closed, .st-none { color: var(--ink-2); }
+.warn { color: var(--warn); }
+.err { color: var(--danger); font-size: 0.8125rem; margin-top: 0.15rem; }
+.sub { color: var(--ink-2); font-size: 0.8125rem; }
+
+progress { appearance: none; width: 8rem; height: 0.6rem; border: 1px solid var(--line); border-radius: 0; background: var(--bg); vertical-align: middle; }
+progress::-webkit-progress-bar { background: var(--bg); }
+progress::-webkit-progress-value { background: var(--accent); }
+progress::-moz-progress-bar { background: var(--accent); }
+progress.p-failed::-webkit-progress-value { background: var(--danger); }
+progress.p-failed::-moz-progress-bar { background: var(--danger); }
+
+/* Forms. */
+label { font-weight: 600; }
+input, textarea, button { font: inherit; color: var(--ink); }
+input[type="number"], textarea {
+  background: var(--bg); border: 1px solid var(--ink-2); border-radius: 2px; padding: 0.4rem 0.5rem;
+}
+input[type="number"] { width: 6rem; font-variant-numeric: tabular-nums; text-align: right; }
+textarea { width: 100%; max-width: 44rem; min-height: 9rem; font-family: var(--mono); font-size: 0.875rem; }
+::placeholder { color: var(--ink-2); opacity: 1; }
+button {
+  cursor: pointer; background: var(--accent); color: var(--on-accent);
+  border: 1px solid var(--accent); border-radius: 2px; padding: 0.45rem 1rem; font-weight: 600;
+}
+button:hover { filter: brightness(1.08); }
+button.quiet { background: transparent; color: var(--ink); border-color: var(--ink-2); padding: 0.1rem 0.5rem; font-weight: 400; font-size: 0.8125rem; }
+button.quiet:hover { border-color: var(--danger); color: var(--danger); filter: none; }
+form.inline { display: inline; margin: 0; }
+.actions { margin-top: 1.5rem; }
+
+/* Narrow: navigation moves to a wrapping strip above the content; no script needed. */
+@media (max-width: 47.99rem) {
+  .shell { display: block; }
+  .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 0.75rem 0 0; }
+  .brand { margin-bottom: 0.5rem; }
+  .side ul { display: flex; flex-wrap: wrap; }
+  .side a { padding: 0.6rem 1rem; }
+  main { padding: 1.25rem 1rem 3rem; }
+  .kv th { width: 45%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .side a { transition: background-color 0.12s ease-out; }
+}

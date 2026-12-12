@@ -43,6 +43,12 @@ crates/
     src/mcp.rs           MCP protocol handler, tool definitions, tool execution
     src/oauth.rs         OAuth 2.1 + refresh tokens, login form, token exchange
     src/semantic.rs      Semantic search (calls embedder /embed, queries db), webhook handler
+    src/admin_ui.rs      Shared admin shell: page() layout + NAV list, respond()
+                         (strict CSP + security headers), /assets/admin.css route.
+                         New admin pages add a NAV row; see DESIGN.md (no inline
+                         script/style, ever)
+    src/admin.css        The one admin stylesheet (tokens on :root, light/dark)
+    src/status_ui.rs     /status body (summary + job tables)
     src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
     src/stdio.rs         `--stdio` mode: MCP over stdin/stdout, env-var creds
                          (BSMCP_BOOKSTACK_TOKEN_ID/SECRET), no DB/port/key;
