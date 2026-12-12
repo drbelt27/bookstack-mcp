@@ -9,10 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::Response;
 use bsmcp_common::db::IndexDb;
 use bsmcp_common::settings::hash_token_id;
 
+use crate::admin_ui::{esc, page, respond, Features};
 use crate::doctor::{self, Status};
 use crate::settings_ui;
 use crate::sse::{self, AppState};
@@ -27,14 +28,6 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
 }
 
 /// "5 min ago" for a unix timestamp; the raw (escaped) value if it is not one.
@@ -132,7 +125,7 @@ async fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
 
 fn row(label: &str, value: &str) -> String {
     format!(
-        r#"<div class="stat-row"><span class="stat-label">{}</span><span class="stat-value">{}</span></div>"#,
+        r#"<tr><th scope="row">{}</th><td>{}</td></tr>"#,
         esc(label),
         value
     )
@@ -159,9 +152,7 @@ pub async fn render(state: &AppState, headers: &HeaderMap) -> String {
     }
     let meta =
         |k: &'static str| async move { state.index_db.get_index_meta(k).await.ok().flatten() };
-    let mut out = String::from(
-        r#"<div class="card"><h2 style="font-size:1rem;margin-bottom:.75rem">System (admin)</h2>"#,
-    );
+    let mut out = String::from(r#"<h2>System (admin)</h2><table class="kv"><tbody>"#);
 
     out.push_str(&row("Server", &format!("v{}", env!("CARGO_PKG_VERSION"))));
     out.push_str(&row("Backend", &esc(state.backend.kind.as_str())));
@@ -194,10 +185,7 @@ pub async fn render(state: &AppState, headers: &HeaderMap) -> String {
                     .unwrap_or_else(|| "none".into());
                 out.push_str(&row("Reranker", &rr));
             }
-            None => out.push_str(&row(
-                "Embedder",
-                "<span style=\"color:#f87171\">unreachable</span>",
-            )),
+            None => out.push_str(&row("Embedder", r#"<span class="bad">unreachable</span>"#)),
         }
         if let Some(n) = sem.acl_page_count().await {
             out.push_str(&row("Pages with stored ACL", &n.to_string()));
@@ -227,7 +215,7 @@ pub async fn render(state: &AppState, headers: &HeaderMap) -> String {
     if let Some(v) = meta("last_webhook_rejected_at").await {
         out.push_str(&row(
             "Last webhook rejected (bad/missing secret)",
-            &format!("<span style=\"color:#fbbf24\">{}</span>", ago(&v)),
+            &format!(r#"<span class="warn">{}</span>"#, ago(&v)),
         ));
     }
 
@@ -240,22 +228,23 @@ pub async fn render(state: &AppState, headers: &HeaderMap) -> String {
     out.push_str(&row("Backups", &esc(&backup)));
 
     out.push_str(
-        r##"<form onsubmit="event.preventDefault();var o=document.getElementById('chk');o.textContent='Running...';fetch('/status/checks',{method:'POST',credentials:'same-origin'}).then(function(r){return r.text()}).then(function(t){o.innerHTML=t});" style="margin-top:.75rem"><button type="submit">Run diagnostics</button></form><div id="chk" style="margin-top:.75rem"></div></div>"##,
+        r#"</tbody></table><div class="actions"><form method="post" action="/status/checks"><button type="submit">Run diagnostics</button></form></div>"#,
     );
     out
 }
 
-fn status_colour(s: Status) -> &'static str {
+fn status_class(s: Status) -> &'static str {
     match s {
-        Status::Pass => "#4ade80",
-        Status::Warn => "#fbbf24",
-        Status::Fail => "#f87171",
-        Status::Skip => "#94a3b8",
+        Status::Pass => "st-succeeded",
+        Status::Warn => "warn",
+        Status::Fail => "bad",
+        Status::Skip => "muted",
     }
 }
 
-/// `POST /status/checks`: run the doctor and return an HTML fragment.
-/// Admin + settings-session only, same-origin, one run at a time.
+/// `POST /status/checks`: run the doctor and render the results as a page
+/// (a plain form post, no script). Admin + settings-session only, same-origin,
+/// one run at a time.
 pub async fn handle_checks(State(state): State<AppState>, headers: HeaderMap) -> Response {
     static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     if !settings_ui::settings_post_origin_allowed(&headers, &state.known_urls)
@@ -264,31 +253,52 @@ pub async fn handle_checks(State(state): State<AppState>, headers: HeaderMap) ->
             .is_none()
         || !is_admin(&state, &headers).await
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return crate::admin_ui::forbidden(Features::of(&state));
     }
     let Ok(_guard) = RUNNING.try_lock() else {
-        return Html("Diagnostics already running, try again shortly.".to_string()).into_response();
+        return checks_page(
+            Features::of(&state),
+            "<p>Diagnostics already running, try again shortly.</p>".into(),
+        );
     };
     let checks = doctor::collect_checks().await;
-    let mut html = String::new();
-    for c in &checks {
-        html.push_str(&format!(
-            r#"<div style="margin-bottom:.5rem"><span style="color:{};font-weight:600">{}</span> <b>{}</b>{} &mdash; {}"#,
-            status_colour(c.status),
-            c.status.as_str(),
-            esc(&c.id),
-            if c.kind == doctor::Kind::Checked { "" } else { " <i>(hypothesis)</i>" },
-            esc(&c.cause),
-        ));
+    checks_page(Features::of(&state), render_checks(&checks))
+}
+
+fn checks_page(feat: Features, inner: String) -> Response {
+    let body = format!(r#"<h1>Diagnostics</h1><p><a href="/status">Back to status</a></p>{inner}"#);
+    respond(
+        StatusCode::OK,
+        page(Some("/status"), feat, "Diagnostics", "", &body),
+    )
+}
+
+fn render_checks(checks: &[doctor::Check]) -> String {
+    let mut html = String::from(
+        r#"<div class="scroll"><table><thead><tr><th scope="col">Result</th><th scope="col">Check</th><th scope="col">Detail</th></tr></thead><tbody>"#,
+    );
+    for c in checks {
+        let mut detail = esc(&c.cause);
         for (label, text) in [("Impact", &c.impact), ("Fix", &c.fix)] {
             if !text.is_empty() {
-                html.push_str(&format!("<br><small>{label}: {}</small>", esc(text)));
+                detail.push_str(&format!(r#"<div class="sub">{label}: {}</div>"#, esc(text)));
             }
         }
-        html.push_str("</div>");
+        html.push_str(&format!(
+            r#"<tr><td><span class="st {}">{}</span></td><td>{}{}</td><td>{detail}</td></tr>"#,
+            status_class(c.status),
+            c.status.as_str(),
+            esc(&c.id),
+            if c.kind == doctor::Kind::Checked {
+                ""
+            } else {
+                r#" <span class="sub">(hypothesis)</span>"#
+            },
+        ));
     }
-    html.push_str("<small>Host-level checks (firewall, Docker, reverse proxy) are not possible from inside the container.</small>");
-    Html(html).into_response()
+    html.push_str("</tbody></table></div>");
+    html.push_str(r#"<p class="help">Host-level checks (firewall, Docker, reverse proxy) are not possible from inside the container.</p>"#);
+    html
 }
 
 #[cfg(test)]
@@ -343,6 +353,28 @@ mod tests {
             Some("1"),
             "throttled: no second write within the gap"
         );
+    }
+
+    #[test]
+    fn diagnostics_render_is_clean_and_escaped() {
+        let checks = vec![doctor::Check {
+            id: "<script>".into(),
+            status: Status::Fail,
+            kind: doctor::Kind::Hypothesis,
+            cause: "<img src=x onerror=alert(1)>".into(),
+            impact: "i".into(),
+            fix: String::new(),
+            commands: vec![],
+        }];
+        let h = crate::admin_ui::page(
+            Some("/status"),
+            Features::ALL,
+            "Diagnostics",
+            "",
+            &render_checks(&checks),
+        );
+        crate::admin_ui::test_util::assert_clean(&h);
+        assert!(h.contains("&lt;script&gt;") && h.contains("st bad"));
     }
 
     #[test]

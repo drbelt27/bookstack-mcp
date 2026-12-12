@@ -1,3 +1,4 @@
+mod admin_ui;
 mod auth_guard;
 mod doctor;
 mod login_guard;
@@ -9,6 +10,7 @@ mod settings_ui;
 mod sse;
 mod staging;
 mod status_system;
+mod status_ui;
 mod stdio;
 
 use std::env;
@@ -18,7 +20,7 @@ use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
-use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::{routing::get, Router};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -315,23 +317,10 @@ async fn main() {
         )
         .route("/token", axum::routing::post(oauth::handle_token))
         .route("/register", axum::routing::post(oauth::handle_register))
+        .route("/assets/admin.css", get(admin_ui::handle_css))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }));
     if state.net.settings_enabled() {
-        let settings_routes = Router::new()
-            .route(
-                "/settings",
-                get(settings_ui::handle_settings_get).post(settings_ui::handle_settings_post),
-            )
-            .route(
-                "/settings/probe",
-                get(settings_ui::handle_settings_probe_get)
-                    .post(settings_ui::handle_settings_probe_post),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                settings_ip_gate,
-            ));
-        app = app.merge(settings_routes);
+        app = app.merge(settings_routes(&state));
         tracing::info!(route = "/settings", "settings_ui_active");
     } else {
         tracing::info!("settings_ui_disabled (BSMCP_SETTINGS_ENABLED=false)");
@@ -349,23 +338,7 @@ async fn main() {
     if state.semantic.is_some() {
         app = app
             .route("/webhooks/bookstack", axum::routing::post(handle_webhook))
-            .route("/status", get(handle_status))
-            .route(
-                "/status/checks",
-                axum::routing::post(status_system::handle_checks),
-            )
-            .route(
-                "/jobs/embed/{id}/cancel",
-                axum::routing::post(handle_cancel_embed_job),
-            )
-            .route(
-                "/jobs/index/{id}/cancel",
-                axum::routing::post(handle_cancel_index_job),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                settings_cookie_gate,
-            ));
+            .merge(status_routes(&state));
         tracing::info!(route = "/webhooks/bookstack", "semantic_webhook_active");
         tracing::info!(
             route = "/status",
@@ -547,247 +520,6 @@ async fn enqueue_index_jobs_for_webhook(
     Ok(())
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn format_timestamp(ts: Option<i64>) -> String {
-    match ts {
-        Some(epoch) => {
-            // Format as relative time + absolute
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let diff = now - epoch;
-            let relative = if diff < 60 {
-                format!("{diff}s ago")
-            } else if diff < 3600 {
-                format!("{}m ago", diff / 60)
-            } else if diff < 86400 {
-                format!("{}h {}m ago", diff / 3600, (diff % 3600) / 60)
-            } else {
-                format!("{}d ago", diff / 86400)
-            };
-            relative
-        }
-        None => "-".to_string(),
-    }
-}
-
-fn badge_class(status: &str) -> &str {
-    match status {
-        "running" => "running",
-        "succeeded" | "completed" => "succeeded",
-        "failed" => "failed",
-        "pending" => "pending",
-        "cancelled" => "cancelled",
-        "closed" => "closed",
-        _ => "none",
-    }
-}
-
-fn bar_color(status: &str) -> &str {
-    match status {
-        "running" => "#3b82f6",
-        "succeeded" | "completed" => "#22c55e",
-        "failed" => "#ef4444",
-        "cancelled" => "#a78bfa",
-        "closed" => "#64748b",
-        _ => "#6b7280",
-    }
-}
-
-fn job_is_terminal(status: &str) -> bool {
-    !matches!(status, "pending" | "running")
-}
-
-fn render_status_label(status: &str, resolved: Option<&str>) -> String {
-    if status == "closed" {
-        match resolved {
-            Some(r) => format!("closed ({})", html_escape(r)),
-            None => "closed".to_string(),
-        }
-    } else {
-        html_escape(status)
-    }
-}
-
-fn render_embed_job_row(job: &bsmcp_common::types::EmbedJob) -> String {
-    let pct = if job.total_pages > 0 {
-        (job.done_pages as f64 / job.total_pages as f64) * 100.0
-    } else {
-        0.0
-    };
-    let color = bar_color(&job.status);
-    let badge = badge_class(&job.status);
-    let scope = html_escape(&job.scope);
-    let started = format_timestamp(job.started_at);
-    let finished = format_timestamp(job.finished_at);
-    let resolved_at = format_timestamp(job.resolved_at);
-    let label = render_status_label(&job.status, job.resolved_status.as_deref());
-    let progress_html = if job.status == "running"
-        || job.status == "succeeded"
-        || job.status == "completed"
-        || job.status == "failed"
-    {
-        format!(
-            r#"
-      <div class="bar-bg bar-sm">
-        <div class="bar-fill" style="width: {pct:.1}%; background: {color};">{done}/{total}</div>
-      </div>"#,
-            done = job.done_pages,
-            total = job.total_pages,
-        )
-    } else {
-        String::new()
-    };
-    let cancel_btn = if !job_is_terminal(&job.status) {
-        format!(
-            r#"<form class="cancel-form" method="post" action="/jobs/embed/{id}/cancel"><button class="cancel-btn" type="submit">Cancel</button></form>"#,
-            id = job.id,
-        )
-    } else {
-        String::new()
-    };
-    let retry_badge = match job.retry_of {
-        Some(p) => format!(r#"<span class="retry-of">↻ retry of #{p}</span>"#),
-        None => String::new(),
-    };
-    let resolved_tag = match job.resolved_status.as_deref() {
-        Some(rs) if job.status != "closed" => format!(
-            r#"<span class="resolved-tag">resolved: {}</span>"#,
-            html_escape(rs)
-        ),
-        _ => String::new(),
-    };
-    let resolved_meta = if job.resolved_at.is_some() {
-        format!("<span>Resolved: {resolved_at}</span>")
-    } else {
-        String::new()
-    };
-    let error_html = match &job.error {
-        Some(e) => format!(r#"<div class="error">Error: {}</div>"#, html_escape(e)),
-        None => String::new(),
-    };
-    let row_class = if job.status == "closed" {
-        "job-row closed-row"
-    } else {
-        "job-row"
-    };
-    let finished_span = if job.finished_at.is_some() {
-        format!("<span>Finished: {finished}</span>")
-    } else {
-        String::new()
-    };
-    format!(
-        r#"
-    <div class="{row_class}">
-      <div class="job-header">
-        <span class="status-badge {badge}">{label}</span>{resolved_tag}
-        <span class="job-scope">{scope}</span>{retry_badge}
-        <span class="job-id">#{id}</span>{cancel_btn}
-      </div>{progress_html}
-      <div class="job-meta">
-        <span>Started: {started}</span>
-        {finished_span}
-        {resolved_meta}
-      </div>{error_html}
-    </div>"#,
-        id = job.id,
-    )
-}
-
-fn render_index_job_row(job: &bsmcp_common::index::IndexJob) -> String {
-    let pct = if job.total > 0 {
-        (job.progress as f64 / job.total as f64) * 100.0
-    } else {
-        0.0
-    };
-    let color = bar_color(&job.status);
-    let badge = badge_class(&job.status);
-    let scope = html_escape(&job.scope);
-    let started = format_timestamp(job.started_at);
-    let finished = format_timestamp(job.finished_at);
-    let resolved_at = format_timestamp(job.resolved_at);
-    let label = render_status_label(&job.status, job.resolved_status.as_deref());
-    let progress_html = if job.status == "running"
-        || job.status == "succeeded"
-        || job.status == "completed"
-        || job.status == "failed"
-    {
-        format!(
-            r#"
-      <div class="bar-bg bar-sm">
-        <div class="bar-fill" style="width: {pct:.1}%; background: {color};">{done}/{total}</div>
-      </div>"#,
-            done = job.progress,
-            total = job.total,
-        )
-    } else {
-        String::new()
-    };
-    let cancel_btn = if !job_is_terminal(&job.status) {
-        format!(
-            r#"<form class="cancel-form" method="post" action="/jobs/index/{id}/cancel"><button class="cancel-btn" type="submit">Cancel</button></form>"#,
-            id = job.id,
-        )
-    } else {
-        String::new()
-    };
-    let retry_badge = match job.retry_of {
-        Some(p) => format!(r#"<span class="retry-of">↻ retry of #{p}</span>"#),
-        None => String::new(),
-    };
-    let resolved_tag = match job.resolved_status.as_deref() {
-        Some(rs) if job.status != "closed" => format!(
-            r#"<span class="resolved-tag">resolved: {}</span>"#,
-            html_escape(rs)
-        ),
-        _ => String::new(),
-    };
-    let resolved_meta = if job.resolved_at.is_some() {
-        format!("<span>Resolved: {resolved_at}</span>")
-    } else {
-        String::new()
-    };
-    let error_html = match &job.error {
-        Some(e) => format!(r#"<div class="error">Error: {}</div>"#, html_escape(e)),
-        None => String::new(),
-    };
-    let row_class = if job.status == "closed" {
-        "job-row closed-row"
-    } else {
-        "job-row"
-    };
-    let finished_span = if job.finished_at.is_some() {
-        format!("<span>Finished: {finished}</span>")
-    } else {
-        String::new()
-    };
-    format!(
-        r#"
-    <div class="{row_class}">
-      <div class="job-header">
-        <span class="status-badge {badge}">{label}</span>{resolved_tag}
-        <span class="job-scope">{scope}</span>{retry_badge}
-        <span class="job-id">#{id}</span>{cancel_btn}
-      </div>{progress_html}
-      <div class="job-meta">
-        <span>Kind: {kind}</span>
-        <span>Started: {started}</span>
-        {finished_span}
-        {resolved_meta}
-      </div>{error_html}
-    </div>"#,
-        id = job.id,
-        kind = html_escape(&job.kind),
-    )
-}
-
 async fn handle_cancel_embed_job(
     State(state): State<sse::AppState>,
     Path(id): Path<i64>,
@@ -802,22 +534,40 @@ async fn handle_cancel_embed_job(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if !bearer_ok && !cookie_ok {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if let Some(r) = admin_ui::mutation_gate(
+        bearer_ok,
+        cookie_ok,
+        &headers,
+        &state.known_urls,
+        admin_ui::Features::of(&state),
+    ) {
+        return r;
     }
     let semantic = match &state.semantic {
         Some(s) => s,
-        None => return StatusCode::NOT_FOUND.into_response(),
+        None => {
+            return admin_ui::notice(
+                StatusCode::NOT_FOUND,
+                admin_ui::Features::of(&state),
+                "Not found",
+                "",
+            )
+        }
     };
     if let Err(e) = semantic.cancel_embed_job(id).await {
         tracing::error!(job_id = id, error = %e, "cancel_embed_job_failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("cancel failed: {e}"),
-        )
-            .into_response();
+        return cancel_failed(&e.to_string(), admin_ui::Features::of(&state));
     }
-    Redirect::to("/status").into_response()
+    admin_ui::redirect("/status")
+}
+
+fn cancel_failed(e: &str, feat: admin_ui::Features) -> axum::response::Response {
+    admin_ui::notice(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        feat,
+        "Cancel failed",
+        &format!(r#"<p class="bad">{}</p>"#, admin_ui::esc(e)),
+    )
 }
 
 async fn handle_cancel_index_job(
@@ -834,19 +584,62 @@ async fn handle_cancel_index_job(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if !bearer_ok && !cookie_ok {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if let Some(r) = admin_ui::mutation_gate(
+        bearer_ok,
+        cookie_ok,
+        &headers,
+        &state.known_urls,
+        admin_ui::Features::of(&state),
+    ) {
+        return r;
     }
     if let Err(e) = state.index_db.cancel_index_job(id).await {
         tracing::error!(job_id = id, error = %e, "cancel_index_job_failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("cancel failed: {e}"),
-        )
-            .into_response();
+        return cancel_failed(&e.to_string(), admin_ui::Features::of(&state));
     }
-    let _ = header::CONTENT_TYPE;
-    Redirect::to("/status").into_response()
+    admin_ui::redirect("/status")
+}
+
+/// `/settings` behind the IP allowlist gate (registered only when enabled).
+fn settings_routes(state: &sse::AppState) -> Router<sse::AppState> {
+    Router::new()
+        .route(
+            "/settings",
+            get(settings_ui::handle_settings_get).post(settings_ui::handle_settings_post),
+        )
+        .route(
+            "/settings/probe",
+            get(settings_ui::handle_settings_probe_get)
+                .post(settings_ui::handle_settings_probe_post),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            settings_ip_gate,
+        ))
+}
+
+/// `/status`, `/status/checks` and the job cancel routes, behind the
+/// settings-cookie gate. Each handler adds its own auth, and the POSTs add
+/// the Origin check (`admin_ui::mutation_gate` / `handle_checks`).
+fn status_routes(state: &sse::AppState) -> Router<sse::AppState> {
+    Router::new()
+        .route("/status", get(handle_status))
+        .route(
+            "/status/checks",
+            axum::routing::post(status_system::handle_checks),
+        )
+        .route(
+            "/jobs/embed/{id}/cancel",
+            axum::routing::post(handle_cancel_embed_job),
+        )
+        .route(
+            "/jobs/index/{id}/cancel",
+            axum::routing::post(handle_cancel_index_job),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            settings_cookie_gate,
+        ))
 }
 
 /// Allowlist gate for the `/settings` routes (they are only registered when
@@ -859,7 +652,13 @@ async fn settings_ip_gate(
 ) -> Response {
     let ip = state.net.client_ip(peer.ip(), req.headers());
     match oauth::settings_gate(&state, ip) {
-        Some(r) => r,
+        // Same status as #51's gate, but as an admin page with the security headers.
+        Some(r) => admin_ui::notice(
+            r.status(),
+            admin_ui::Features::of(&state),
+            "Not available",
+            "<p>This page is not available from here.</p>",
+        ),
         None => next.run(req).await,
     }
 }
@@ -897,22 +696,49 @@ async fn handle_status(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
+    let feat = admin_ui::Features::of(&state);
+    let notice = |status: StatusCode, title: &str, body: &str| {
+        let html = admin_ui::page(Some("/status"), feat, title, "", body);
+        admin_ui::respond(status, html)
+    };
     if !bearer_ok && !cookie_ok {
-        return (
+        return notice(
             StatusCode::UNAUTHORIZED,
-            Html(format!(r#"<html><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#e2e8f0;"><h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token{}.</p></body></html>"#,
-                if state.net.settings_enabled() { r##" or sign in via <a href="/settings" style="color:#3498db;">/settings</a> first"## } else { "" })),
-        ).into_response();
+            "Unauthorized",
+            &format!(
+                "<h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token{}.</p>",
+                if state.net.settings_enabled() {
+                    r#" or sign in via <a href="/settings">/settings</a> first"#
+                } else {
+                    ""
+                }
+            ),
+        );
     }
 
     let semantic = match &state.semantic {
         Some(s) => s,
-        None => return Html("Semantic search not enabled".to_string()).into_response(),
+        None => {
+            return notice(
+                StatusCode::OK,
+                "Status",
+                "<h1>Status</h1><p>Semantic search is not enabled.</p>",
+            )
+        }
     };
 
     let stats = match semantic.embedding_status().await {
         Ok(s) => s,
-        Err(e) => return Html(format!("Error: {}", html_escape(&e.to_string()))).into_response(),
+        Err(e) => {
+            return notice(
+                StatusCode::OK,
+                "Status",
+                &format!(
+                    r#"<h1>Status</h1><p class="bad">Error: {}</p>"#,
+                    admin_ui::esc(&e.to_string())
+                ),
+            )
+        }
     };
 
     let jobs = semantic.list_jobs(10).await.unwrap_or_default();
@@ -933,28 +759,6 @@ async fn handle_status(
         ""
     };
 
-    // Build job rows
-    let mut job_rows = String::new();
-    for job in &jobs {
-        job_rows.push_str(&render_embed_job_row(job));
-    }
-
-    if jobs.is_empty() {
-        job_rows =
-            r#"<div class="job-row"><span style="color:#64748b">No embed jobs found</span></div>"#
-                .to_string();
-    }
-
-    let mut index_job_rows = String::new();
-    for job in &index_jobs {
-        index_job_rows.push_str(&render_index_job_row(job));
-    }
-    if index_jobs.is_empty() {
-        index_job_rows =
-            r#"<div class="job-row"><span style="color:#64748b">No index jobs found</span></div>"#
-                .to_string();
-    }
-
     let pending_count = jobs.iter().filter(|j| j.status == "pending").count()
         + index_jobs.iter().filter(|j| j.status == "pending").count();
     let running_count = jobs.iter().filter(|j| j.status == "running").count()
@@ -966,83 +770,16 @@ async fn handle_status(
     };
 
     let system_section = status_system::render(&state, &headers).await;
-
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html><head>
-<meta charset="utf-8">
-<title>BookStack MCP — Embedding Status</title>
-{auto_refresh}
-<style>
-  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; padding: 2rem; }}
-  .container {{ max-width: 720px; margin: 0 auto; }}
-  h1 {{ font-size: 1.25rem; font-weight: 600; margin-bottom: 1.5rem; color: #f8fafc; }}
-  h2 {{ font-size: 1rem; font-weight: 600; margin-bottom: 0.75rem; color: #f8fafc; }}
-  .card {{ background: #1e293b; border-radius: 0.75rem; padding: 1.5rem; margin-bottom: 1rem; }}
-  .stat-row {{ display: flex; justify-content: space-between; padding: 0.5rem 0; border-bottom: 1px solid #334155; }}
-  .stat-row:last-child {{ border-bottom: none; }}
-  .stat-label {{ color: #94a3b8; }}
-  .stat-value {{ font-weight: 500; font-variant-numeric: tabular-nums; }}
-  .bar-bg {{ background: #334155; border-radius: 9999px; height: 1.5rem; overflow: hidden; margin: 0.5rem 0; }}
-  .bar-sm {{ height: 1.25rem; }}
-  .bar-fill {{ height: 100%%; border-radius: 9999px; transition: width 0.5s ease; display: flex; align-items: center; justify-content: center; font-size: 0.7rem; font-weight: 600; min-width: 2.5rem; color: #fff; }}
-  .status-badge {{ display: inline-block; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.7rem; font-weight: 600; text-transform: uppercase; }}
-  .running {{ background: #1e3a5f; color: #60a5fa; }}
-  .succeeded {{ background: #14532d; color: #4ade80; }}
-  .completed {{ background: #14532d; color: #4ade80; }}
-  .failed {{ background: #450a0a; color: #f87171; }}
-  .pending {{ background: #3f3f46; color: #a1a1aa; }}
-  .cancelled {{ background: #2e1065; color: #c4b5fd; }}
-  .closed {{ background: #1e293b; color: #94a3b8; }}
-  .none {{ background: #27272a; color: #71717a; }}
-  .error {{ color: #f87171; font-size: 0.8rem; margin-top: 0.25rem; }}
-  .retry-of {{ background: #1e293b; color: #fbbf24; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.65rem; }}
-  .resolved-tag {{ color: #94a3b8; font-size: 0.75rem; margin-left: 0.25rem; }}
-  .cancel-form {{ display: inline; margin-left: 0.5rem; }}
-  .cancel-btn {{ background: transparent; color: #94a3b8; border: 1px solid #475569; border-radius: 0.25rem; padding: 0.05rem 0.4rem; font-size: 0.7rem; cursor: pointer; }}
-  .cancel-btn:hover {{ background: #450a0a; color: #f87171; border-color: #f87171; }}
-  .closed-row {{ opacity: 0.55; }}
-  .job-row {{ padding: 0.75rem 0; border-bottom: 1px solid #334155; }}
-  .job-row:last-child {{ border-bottom: none; }}
-  .job-header {{ display: flex; align-items: center; gap: 0.5rem; }}
-  .job-scope {{ font-weight: 500; }}
-  .job-id {{ color: #64748b; font-size: 0.8rem; margin-left: auto; }}
-  .job-meta {{ display: flex; gap: 1rem; font-size: 0.8rem; color: #94a3b8; margin-top: 0.25rem; }}
-  .footer {{ text-align: center; color: #475569; font-size: 0.75rem; margin-top: 2rem; }}
-</style>
-</head><body>
-<div class="container">
-  <h1>BookStack MCP — Embedding Status</h1>
-  {system_section}
-  <div class="card">
-    <div class="stat-row">
-      <span class="stat-label">Indexed Pages</span>
-      <span class="stat-value">{total_pages}</span>
-    </div>
-    <div class="stat-row">
-      <span class="stat-label">Total Chunks</span>
-      <span class="stat-value">{total_chunks}</span>
-    </div>
-    <div class="stat-row">
-      <span class="stat-label">Queue</span>
-      <span class="stat-value">{queue_summary}</span>
-    </div>
-  </div>
-  <div class="card">
-    <h2>Embed Job Queue</h2>
-    {job_rows}
-  </div>
-  <div class="card">
-    <h2>Index Job Queue</h2>
-    {index_job_rows}
-  </div>
-  <div class="footer">Auto-refreshes every 5s while jobs are active</div>
-</div>
-</body></html>"#
+    let body = status_ui::render_body(
+        total_pages,
+        total_chunks,
+        &queue_summary,
+        &system_section,
+        &jobs,
+        &index_jobs,
     );
-
-    Html(html).into_response()
+    let html = admin_ui::page(Some("/status"), feat, "Status", auto_refresh, &body);
+    admin_ui::respond(StatusCode::OK, html)
 }
 
 async fn run_migration(args: &[String]) {
@@ -1210,5 +947,174 @@ mod gate_tests {
         let disabled =
             serve(login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap()).await;
         assert_eq!(fetch(&disabled, "/status").await, (200, "false".into()));
+    }
+
+    /// The real `settings_routes` + `status_routes` (gates and handlers) with
+    /// the given net config. Returns (base url, valid settings-session cookie).
+    async fn serve_admin(net: login_guard::NetConfig) -> (String, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
+            &std::env::temp_dir().join(format!("bsmcp-admin-{}.db", uuid::Uuid::new_v4())),
+            "test-encryption-key-thirty-two-chars-long",
+        ));
+        let mut state = sse::AppState::new(
+            BackendConfig::new(
+                bsmcp_common::backend::BackendKind::BookStack,
+                "http://127.0.0.1:1",
+                None,
+            ),
+            db.clone(),
+            db,
+            vec![base.clone()],
+            None,
+            PathBuf::new(),
+            None,
+            Arc::new(TimezoneConfig::from_env()),
+            5,
+        );
+        state.net = Arc::new(net);
+        let sid =
+            settings_ui::issue_settings_session(&state.settings_sessions, "id", "secret").await;
+        let app = settings_routes(&state)
+            .merge(status_routes(&state))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        (base, format!("{}={sid}", settings_ui::SETTINGS_COOKIE_NAME))
+    }
+
+    struct Reply {
+        status: u16,
+        headers: reqwest::header::HeaderMap,
+        body: String,
+    }
+
+    async fn send(
+        method: reqwest::Method,
+        base: &str,
+        path: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> Reply {
+        let c = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut r = c.request(method, format!("{base}{path}"));
+        if let Some(v) = cookie {
+            r = r.header("cookie", v);
+        }
+        if let Some(v) = origin {
+            r = r.header("origin", v);
+        }
+        let r = r.send().await.unwrap();
+        Reply {
+            status: r.status().as_u16(),
+            headers: r.headers().clone(),
+            body: r.text().await.unwrap(),
+        }
+    }
+
+    fn assert_admin_headers(r: &Reply) {
+        let h = &r.headers;
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'") && !csp.contains("unsafe-inline"));
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["cache-control"], "no-store");
+        assert_eq!(h["x-frame-options"], "DENY");
+    }
+
+    const CANCEL: &str = "/jobs/index/1/cancel";
+
+    #[tokio::test]
+    async fn cancel_and_checks_need_origin_for_cookie_callers() {
+        let (base, cookie) = serve_admin(login_guard::NetConfig::default()).await;
+        for path in [CANCEL, "/jobs/embed/1/cancel", "/status/checks"] {
+            let r = send(
+                reqwest::Method::POST,
+                &base,
+                path,
+                Some(&cookie),
+                Some("https://evil.example.com"),
+            )
+            .await;
+            assert_eq!(r.status, 403, "{path}: cross-origin cookie POST");
+            assert_admin_headers(&r);
+            let r = send(reqwest::Method::POST, &base, path, Some(&cookie), None).await;
+            assert_eq!(r.status, 403, "{path}: cookie POST without Origin");
+        }
+        // Same origin passes both #51's cookie gate and the Origin gate.
+        let r = send(
+            reqwest::Method::POST,
+            &base,
+            CANCEL,
+            Some(&cookie),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(r.status, 303, "{}", r.body);
+        assert_eq!(r.headers["location"], "/status");
+        assert_admin_headers(&r);
+    }
+
+    #[tokio::test]
+    async fn cookie_is_dropped_by_settings_gates_before_the_origin_gate() {
+        // IP not allowed for /settings: #51's cookie gate strips the cookie, so 401 not 303.
+        let denied = login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap();
+        let (base, cookie) = serve_admin(denied).await;
+        let r = send(
+            reqwest::Method::POST,
+            &base,
+            CANCEL,
+            Some(&cookie),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(r.status, 401);
+        assert_admin_headers(&r);
+        // /settings itself is refused by the IP gate, as an admin page with headers.
+        let r = send(
+            reqwest::Method::GET,
+            &base,
+            "/settings",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 403);
+        assert_admin_headers(&r);
+        // Settings disabled: same 401, and nothing on the page links to /settings.
+        let off = login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap();
+        let (base, cookie) = serve_admin(off).await;
+        let r = send(
+            reqwest::Method::POST,
+            &base,
+            CANCEL,
+            Some(&cookie),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(r.status, 401);
+        assert!(!r.body.contains("/settings"), "{}", r.body);
+        let r = send(reqwest::Method::GET, &base, "/status", None, None).await;
+        assert_eq!(r.status, 401);
+        assert_admin_headers(&r);
+        assert!(!r.body.contains("/settings"), "{}", r.body);
+        assert!(r.body.contains("Bearer"));
+    }
+
+    #[tokio::test]
+    async fn status_401_links_settings_only_when_enabled() {
+        let (base, _) = serve_admin(login_guard::NetConfig::default()).await;
+        let r = send(reqwest::Method::GET, &base, "/status", None, None).await;
+        assert_eq!(r.status, 401);
+        assert!(r.body.contains(r#"href="/settings""#));
     }
 }
