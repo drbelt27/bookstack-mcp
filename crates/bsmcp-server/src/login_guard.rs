@@ -310,7 +310,7 @@ pub struct LoginGuard {
 /// Counts only (no addresses) for the Statistics page.
 #[derive(Default, Debug, PartialEq)]
 pub struct GuardStats {
-    /// Rejected credentials in the last 24 hours (rolling, resets on restart).
+    /// Rejected credentials in roughly the last 24 hours (hourly buckets; resets on restart).
     pub failures_24h: u64,
     pub blocked: usize,
     pub failing: usize,

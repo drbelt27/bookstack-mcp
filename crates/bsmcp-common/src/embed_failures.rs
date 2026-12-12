@@ -27,7 +27,17 @@ pub struct FailedPage {
 /// Map a raw error to a fixed label. The input is only inspected, never kept.
 pub fn classify(err: &str) -> &'static str {
     let e = err.to_ascii_lowercase();
-    let has = |p: &[&str]| p.iter().any(|s| e.contains(s));
+    // Status codes match whole tokens only ("4013" is not 413).
+    let words: Vec<&str> = e.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let has = |p: &[&str]| {
+        p.iter().any(|s| {
+            if s.bytes().all(|b| b.is_ascii_digit()) {
+                words.contains(s)
+            } else {
+                e.contains(s)
+            }
+        })
+    };
     if has(&["413", "payload too large"]) {
         "payload too large"
     } else if has(&["429", "rate limit", "too many requests"]) {
@@ -53,6 +63,14 @@ pub fn now_secs() -> i64 {
 
 pub fn parse(s: &str) -> Vec<FailedPage> {
     serde_json::from_str(s).unwrap_or_default()
+}
+
+/// Entries still within retention at `now` (read-time filter: nothing may
+/// show as current just because no later job pruned the stored list).
+pub fn live(list: Vec<FailedPage>, now: i64) -> Vec<FailedPage> {
+    list.into_iter()
+        .filter(|f| now - f.at < RETENTION_SECS)
+        .collect()
 }
 
 /// New list: drop pages that now succeeded and stale entries, upsert this
@@ -166,6 +184,27 @@ mod tests {
         let s = r.snapshot();
         assert_eq!(s.len(), MAX_RECENT);
         assert_eq!(s[0], (49, "rate limited"));
+    }
+
+    #[test]
+    fn live_hides_stale_entries_and_status_codes_match_whole_tokens() {
+        let l = vec![
+            FailedPage {
+                page_id: 1,
+                at: 0,
+                reason: "other".into(),
+            },
+            FailedPage {
+                page_id: 2,
+                at: RETENTION_SECS,
+                reason: "other".into(),
+            },
+        ];
+        let out = live(l, RETENTION_SECS + 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].page_id, 2);
+        assert_eq!(classify("page 4013 failed"), "other");
+        assert_eq!(classify("embed error 413: x"), "payload too large");
     }
 
     #[test]

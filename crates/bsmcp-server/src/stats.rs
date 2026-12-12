@@ -261,7 +261,7 @@ pub fn render_body(d: &Data) -> String {
 <h2>Security</h2>
 <table class="kv"><tbody>
 {}{}{}{}</tbody></table>
-<p class="help">Failed logins are a rolling 24 h count, kept in memory (reset on restart). Throttle figures are a current snapshot per IP bucket. Addresses are not listed. Last admin sign-in is the last admin settings session opened (time only, stored in the database).</p>"#,
+<p class="help">Failed logins are an approximate 24 h count (hourly buckets), kept in memory (reset on restart). Throttle figures are a current snapshot per IP bucket. Addresses are not listed. Last admin sign-in is the last admin settings session opened (time only, stored in the database).</p>"#,
         kv("Indexed pages", &d.pages.to_string()),
         kv("Chunks", &d.chunks.to_string()),
         kv("Last full walk", &when(&d.last_full_walk)),
@@ -279,7 +279,7 @@ pub fn render_body(d: &Data) -> String {
         kv("Latency p50", &ms(s.p50_ms)),
         kv("Latency p95", &ms(s.p95_ms)),
         kv("Total calls", &s.total.to_string()),
-        kv("Failed logins (last 24 h)", &g.failures_24h.to_string()),
+        kv("Failed logins (~24 h)", &g.failures_24h.to_string()),
         kv("Last admin sign-in", &when(&d.last_admin_login)),
         kv("IP buckets currently throttled", &g.blocked.to_string()),
         kv("IP buckets with recent failures", &g.failing.to_string()),
@@ -361,7 +361,7 @@ pub async fn handle_stats(State(state): State<AppState>, headers: HeaderMap) -> 
         failed_jobs,
         failed_pages: meta(embed_failures::META_KEY)
             .await
-            .map(|s| embed_failures::parse(&s))
+            .map(|s| embed_failures::live(embed_failures::parse(&s), now_secs()))
             .unwrap_or_default(),
         last_admin_login: meta(ADMIN_LOGIN_KEY).await,
         embedder,
@@ -475,7 +475,7 @@ mod tests {
         assert!(h.contains("Page 38: &lt;b&gt;payload"));
         assert!(h.contains("&lt;i&gt;timeout"));
         assert!(h.contains("Pages failing to embed</th><td class=\"num\">1<"));
-        assert!(h.contains("Last admin sign-in") && h.contains("Failed logins (last 24 h)"));
+        assert!(h.contains("Last admin sign-in") && h.contains("Failed logins (~24 h)"));
         let mut d = data();
         d.last_admin_login = None;
         d.failed_pages.clear();
