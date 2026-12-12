@@ -979,7 +979,7 @@ pub async fn run_cli(args: &[String], db: Arc<dyn bsmcp_common::db::DbBackend>) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::admin_ui::test_util::assert_clean;
     use bsmcp_common::backend::{BackendConfig, BackendKind};
@@ -1114,7 +1114,7 @@ mod tests {
         url
     }
 
-    fn new_state(mode: Mode) -> AppState {
+    pub(crate) fn new_state(mode: Mode) -> AppState {
         new_state_at(mode, &fake_bookstack())
     }
 
@@ -1138,23 +1138,23 @@ mod tests {
         s
     }
 
-    fn post_headers() -> HeaderMap {
+    pub(crate) fn post_headers() -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "mcp.example.com".parse().unwrap());
         h.insert(header::ORIGIN, "https://mcp.example.com".parse().unwrap());
         h
     }
 
-    fn peer(s: &str) -> ConnectInfo<SocketAddr> {
+    pub(crate) fn peer(s: &str) -> ConnectInfo<SocketAddr> {
         ConnectInfo(format!("{s}:4000").parse().unwrap())
     }
 
-    async fn body(r: Response) -> String {
+    pub(crate) async fn body(r: Response) -> String {
         String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
             .into_owned()
     }
 
-    fn code_now(secret_b32: &str, offset: i64) -> String {
+    pub(crate) fn code_now(secret_b32: &str, offset: i64) -> String {
         let key = base32_decode(secret_b32).unwrap();
         let step = (now_unix() / 30) as i64 + offset;
         format!("{:06}", hotp(&key, step as u64, 6))
@@ -1194,7 +1194,7 @@ mod tests {
     }
 
     /// Enrol `id`: returns (secret, recovery codes).
-    async fn enrol(s: &AppState, id: &str) -> (String, Vec<String>) {
+    pub(crate) async fn enrol(s: &AppState, id: &str) -> (String, Vec<String>) {
         let (pid, page) = login(s, id).await;
         assert!(page.contains("/2fa/qr?p="), "enrolment page");
         let secret =
@@ -1654,7 +1654,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Buf(pub(crate) Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Buf {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(b);

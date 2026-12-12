@@ -54,7 +54,11 @@ impl SqliteDb {
                     and the precision-cascade pool multipliers, persisted as
                     JSON blobs. Empty/NULL means: use defaults. */
                  kb_scopes_json TEXT,
-                 cascade_multipliers_json TEXT
+                 cascade_multipliers_json TEXT,
+                 /* Issue #48 — embedder overrides (JSON) and the provider API
+                    key (AES-GCM, same key as the token tables). */
+                 embed_settings_json TEXT,
+                 embed_api_key_enc TEXT
                  /* Issue #122 — the v0.13.0-RC `indexed_shelves_json` column
                     (and the v0.12.x `hive_shelf_id` + `user_journals_shelf_id`
                     columns it replaced) are dropped via the migration block
@@ -218,6 +222,8 @@ impl SqliteDb {
             // via .ok() (same pattern as the v0.8.0 block).
             "ALTER TABLE global_settings ADD COLUMN kb_scopes_json TEXT",
             "ALTER TABLE global_settings ADD COLUMN cascade_multipliers_json TEXT",
+            "ALTER TABLE global_settings ADD COLUMN embed_settings_json TEXT",
+            "ALTER TABLE global_settings ADD COLUMN embed_api_key_enc TEXT",
             // Issue #122 — drop the v0.13.0-RC `indexed_shelves_json` column
             // (added by #120 to replace the v0.12.x `hive_shelf_id` +
             // `user_journals_shelf_id` pair, themselves dropped here). The
@@ -540,7 +546,7 @@ impl DbBackend for SqliteDb {
             let row = conn
                 .query_row(
                     "SELECT set_by_token_hash, updated_at,
-                        kb_scopes_json, cascade_multipliers_json
+                        kb_scopes_json, cascade_multipliers_json, embed_settings_json
                  FROM global_settings WHERE id = 1",
                     [],
                     |row| {
@@ -554,7 +560,13 @@ impl DbBackend for SqliteDb {
                             .as_deref()
                             .and_then(|s| serde_json::from_str(s).ok())
                             .unwrap_or_default();
+                        let embed = row
+                            .get::<_, Option<String>>(4)?
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_default();
                         Ok(GlobalSettings {
+                            embed,
                             set_by_token_hash: row.get::<_, Option<String>>(0)?,
                             updated_at: row.get::<_, i64>(1)?,
                             kb_scopes,
@@ -592,6 +604,8 @@ impl DbBackend for SqliteDb {
             Some(serde_json::to_string(&s.cascade_multipliers).map_err(|e| {
                 format!("save_global_settings: serialize cascade_multipliers: {e}")
             })?);
+        let embed_json = serde_json::to_string(&s.embed)
+            .map_err(|e| format!("save_global_settings: serialize embed: {e}"))?;
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             let existing_setter: Option<String> = conn
@@ -608,17 +622,57 @@ impl DbBackend for SqliteDb {
                  SET set_by_token_hash = ?1,
                      updated_at = ?2,
                      kb_scopes_json = ?3,
-                     cascade_multipliers_json = ?4
+                     cascade_multipliers_json = ?4,
+                     embed_settings_json = ?5
                  WHERE id = 1",
                 params![
                     final_setter,
                     SqliteDb::now_secs(),
                     kb_scopes_json,
                     cascade_multipliers_json,
+                    embed_json,
                 ],
             )
             .map_err(|e| format!("save_global_settings: {e}"))?;
             Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn get_embed_api_key(&self) -> Result<Option<String>, String> {
+        let conn = self.conn.clone();
+        let enc: Option<String> = tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.query_row(
+                "SELECT embed_api_key_enc FROM global_settings WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(None)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?;
+        match enc {
+            None => Ok(None),
+            Some(e) => self
+                .decrypt(&e)
+                .map(Some)
+                .ok_or_else(|| "embed API key cannot be decrypted".to_string()),
+        }
+    }
+
+    async fn set_embed_api_key(&self, key: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.clone();
+        let enc = key.map(|k| self.encrypt(k));
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "UPDATE global_settings SET embed_api_key_enc = ?1 WHERE id = 1",
+                params![enc],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("set_embed_api_key: {e}"))
         })
         .await
         .map_err(|e| format!("Task failed: {e}"))?
@@ -4206,6 +4260,71 @@ mod lifecycle_tests {
             .unwrap();
         assert!(g2.updated_at > 0, "save bumps updated_at");
 
+        drop(db);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Issue #48 — embed overrides round-trip and survive a save that does not
+    /// touch them; the API key is write-only, encrypted at rest, and replaced
+    /// or cleared on demand.
+    #[tokio::test]
+    async fn embed_settings_and_encrypted_api_key_round_trip() {
+        let path = env::temp_dir().join(format!(
+            "bsmcp-test-embed48-{}-{}.db",
+            std::process::id(),
+            TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db = SqliteDb::open(&path, "test-encryption-key-thirty-two-chars-long");
+        let mut g = bsmcp_common::db::DbBackend::get_global_settings(&db)
+            .await
+            .unwrap();
+        assert_eq!(g.embed, bsmcp_common::settings::EmbedSettings::default());
+        g.embed.batch_size = Some(7);
+        g.embed.delay_ms = Some(0);
+        bsmcp_common::db::DbBackend::save_global_settings(&db, &g, "h")
+            .await
+            .unwrap();
+        let g2 = bsmcp_common::db::DbBackend::get_global_settings(&db)
+            .await
+            .unwrap();
+        assert_eq!((g2.embed.batch_size, g2.embed.delay_ms), (Some(7), Some(0)));
+
+        assert!(bsmcp_common::db::DbBackend::get_embed_api_key(&db)
+            .await
+            .unwrap()
+            .is_none());
+        bsmcp_common::db::DbBackend::set_embed_api_key(&db, Some("sk-very-secret-value"))
+            .await
+            .unwrap();
+        // A later settings save must not clobber the key.
+        bsmcp_common::db::DbBackend::save_global_settings(&db, &g2, "h")
+            .await
+            .unwrap();
+        assert_eq!(
+            bsmcp_common::db::DbBackend::get_embed_api_key(&db)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sk-very-secret-value")
+        );
+        // At rest: ciphertext only, and a different key cannot read it.
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw
+            .windows(b"sk-very-secret-value".len())
+            .any(|w| w == b"sk-very-secret-value"));
+        let other = SqliteDb::open(&path, "another-encryption-key-thirty-two-chars!");
+        assert!(bsmcp_common::db::DbBackend::get_embed_api_key(&other)
+            .await
+            .is_err());
+        drop(other);
+
+        bsmcp_common::db::DbBackend::set_embed_api_key(&db, None)
+            .await
+            .unwrap();
+        assert!(bsmcp_common::db::DbBackend::get_embed_api_key(&db)
+            .await
+            .unwrap()
+            .is_none());
         drop(db);
         std::fs::remove_file(&path).ok();
     }

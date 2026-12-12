@@ -22,7 +22,10 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use zeroize::Zeroize;
 
-use bsmcp_common::settings::{hash_token_id, CascadeMultipliers, GlobalSettings, ScopeDef};
+use bsmcp_common::settings::{
+    hash_token_id, validate_embed_api_key, CascadeMultipliers, EmbedSettings, GlobalSettings,
+    ScopeDef,
+};
 
 use crate::admin_ui::{esc, forbidden, notice, page, redirect, respond, Features};
 use crate::sse::AppState;
@@ -157,7 +160,20 @@ pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderM
         return redirect(AUTHORIZE_REDIRECT);
     }
     let globals = state.db.get_global_settings().await.unwrap_or_default();
-    let extra = crate::admin_2fa::settings_form_extra(&state, &headers).await;
+    let mut extra = String::new();
+    // The embedder section is admin-only: shown only when BookStack says so.
+    if let Some((id, secret)) = resolve_session(&headers, &state.settings_sessions).await {
+        if state
+            .backend_client(&id, &secret)
+            .is_admin()
+            .await
+            .unwrap_or(false)
+        {
+            let key_set = state.db.get_embed_api_key().await.map(|k| k.is_some()).ok();
+            extra.push_str(&render_embed_section(&globals.embed, key_set));
+        }
+    }
+    extra.push_str(&crate::admin_2fa::settings_form_extra(&state, &headers).await);
     respond(
         StatusCode::OK,
         render_settings_page(&globals, Features::of(&state), &extra),
@@ -183,6 +199,18 @@ pub struct SettingsForm {
     pub cascade_stage4: Option<String>,
     #[serde(default)]
     pub kb_scopes_json: Option<String>,
+    // Issue #48 — embedder overrides. Absent = keep, blank = clear (env default).
+    #[serde(default)]
+    pub embed_batch_size: Option<String>,
+    #[serde(default)]
+    pub embed_delay_ms: Option<String>,
+    #[serde(default)]
+    pub embed_api_url: Option<String>,
+    /// Write-only provider key: blank keeps the stored one. Never echoed or logged.
+    #[serde(default)]
+    pub embed_api_key: Option<String>,
+    #[serde(default)]
+    pub embed_api_key_clear: Option<String>,
     /// Authenticator/recovery code, required to save when 2FA is on (issue #45).
     #[serde(default)]
     pub otp: Option<String>,
@@ -226,8 +254,29 @@ pub async fn handle_settings_post(
     // Globals: only persist when the calling token is admin.
     let bs_client = state.backend_client(&token_id, &token_secret);
     let is_admin = bs_client.is_admin().await.unwrap_or(false);
+    if !is_admin {
+        crate::login_guard::audit("settings-save", "denied", "not_admin", ip, Some(&token_id));
+    }
     if is_admin {
         let mut globals = state.db.get_global_settings().await.unwrap_or_default();
+
+        // Issue #48 — validate before anything is persisted so a bad value
+        // rejects the whole save.
+        let (new_embed, key_change) = match apply_embed_form(&globals.embed, &form) {
+            Ok(v) => v,
+            Err(e) => return error_with(StatusCode::BAD_REQUEST, e, Features::of(&state)),
+        };
+        let mut changed: Vec<&str> = Vec::new();
+        if new_embed.batch_size != globals.embed.batch_size {
+            changed.push("embed_batch_size");
+        }
+        if new_embed.delay_ms != globals.embed.delay_ms {
+            changed.push("embed_delay_ms");
+        }
+        if new_embed.api_url != globals.embed.api_url {
+            changed.push("embed_api_url");
+        }
+        globals.embed = new_embed;
 
         // Issue #80 — cascade multipliers. An empty input keeps the existing
         // value (so partial form posts don't accidentally reset the cascade
@@ -277,6 +326,36 @@ pub async fn handle_settings_post(
                 Features::of(&state),
             );
         }
+        let key_value = match &key_change {
+            KeyChange::Keep => None,
+            KeyChange::Set(k) => Some(Some(k.as_str())),
+            KeyChange::Clear => Some(None),
+        };
+        if let Some(v) = key_value {
+            if let Err(e) = state.db.set_embed_api_key(v).await {
+                // No shared transaction across the two writes: say so plainly.
+                crate::login_guard::audit(
+                    "settings-save",
+                    "partial",
+                    &format!("{},embed_api_key_not_saved", changed.join(",")),
+                    ip,
+                    Some(&token_id),
+                );
+                return error_response(
+                    format!("Settings saved; the API key was NOT saved ({e}). Enter it again."),
+                    Features::of(&state),
+                );
+            }
+            changed.push("embed_api_key");
+        }
+        // Names only, never values (secrets included).
+        crate::login_guard::audit(
+            "settings-save",
+            "success",
+            &changed.join(","),
+            ip,
+            Some(&token_id),
+        );
     }
 
     redirect("/settings")
@@ -317,14 +396,101 @@ fn parse_optional_u32(v: &Option<String>) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
+enum KeyChange {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// Fold the form into new embed settings + a key change; the first invalid
+/// field aborts. Messages never contain the submitted key.
+fn apply_embed_form(
+    cur: &EmbedSettings,
+    form: &SettingsForm,
+) -> Result<(EmbedSettings, KeyChange), String> {
+    fn field<T: std::str::FromStr>(
+        raw: &Option<String>,
+        cur: Option<T>,
+        what: &str,
+    ) -> Result<Option<T>, String> {
+        match raw.as_deref().map(str::trim) {
+            None => Ok(cur),
+            Some("") => Ok(None),
+            Some(v) => v
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("{what} must be a whole number.")),
+        }
+    }
+    let mut e = EmbedSettings {
+        batch_size: field(&form.embed_batch_size, cur.batch_size, "Batch size")?,
+        delay_ms: field(&form.embed_delay_ms, cur.delay_ms, "Delay")?,
+        api_url: cur.api_url.clone(),
+    };
+    if let Some(u) = form.embed_api_url.as_deref().map(str::trim) {
+        e.api_url = (!u.is_empty()).then(|| u.to_string());
+    }
+    e.validate()?;
+    let key = if form.embed_api_key_clear.is_some() {
+        KeyChange::Clear
+    } else if e.api_origin() != cur.api_origin()
+        && form
+            .embed_api_key
+            .as_deref()
+            .is_none_or(|k| k.trim().is_empty())
+    {
+        // The stored key must never be sent to a different host: drop it.
+        KeyChange::Clear
+    } else {
+        match form.embed_api_key.as_deref().map(str::trim) {
+            None | Some("") => KeyChange::Keep,
+            Some(k) => {
+                validate_embed_api_key(k)?;
+                KeyChange::Set(k.to_string())
+            }
+        }
+    };
+    Ok((e, key))
+}
+
 fn error_response(msg: String, feat: Features) -> Response {
+    error_with(StatusCode::INTERNAL_SERVER_ERROR, msg, feat)
+}
+
+fn error_with(status: StatusCode, msg: String, feat: Features) -> Response {
     let body = format!(
         r#"<h1>Settings not saved</h1><p class="bad">{}</p><p><a href="/settings">Back to settings</a></p>"#,
         esc(&msg)
     );
-    respond(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        page(Some("/settings"), feat, "Error", "", &body),
+    respond(status, page(Some("/settings"), feat, "Error", "", &body))
+}
+
+/// Admin-only embedder section. `key_set` None = stored key unreadable.
+fn render_embed_section(e: &EmbedSettings, key_set: Option<bool>) -> String {
+    let num = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_default();
+    let key_state = match key_set {
+        Some(true) => "set",
+        Some(false) => "not set (environment value, if any, applies)",
+        None => "unreadable: enter it again",
+    };
+    format!(
+        r#"<h2>Embedder</h2>
+<p class="help">Overrides for the environment defaults; a blank field reverts to the default. Batch size and delay apply from the next embed job, no restart. API URL and key are read when the embedder starts, so they need an embedder restart. Changing the API URL to a different host removes the stored key unless you enter a new one in the same save. The provider, model and <code>BSMCP_ENCRYPTION_KEY</code> stay environment-only.</p>
+<p><label for="embed_batch_size">Batch size (1-{bmax})</label></p>
+<p><input type="number" id="embed_batch_size" name="embed_batch_size" min="1" max="{bmax}" value="{b}" placeholder="BSMCP_EMBED_BATCH_SIZE"></p>
+<p><label for="embed_delay_ms">Delay between batches, ms (0-{dmax})</label></p>
+<p><input type="number" id="embed_delay_ms" name="embed_delay_ms" min="0" max="{dmax}" value="{d}" placeholder="BSMCP_EMBED_DELAY_MS"></p>
+<p><label for="embed_api_url">Provider API URL (http or https)</label></p>
+<p><input type="text" id="embed_api_url" name="embed_api_url" spellcheck="false" value="{u}" placeholder="BSMCP_EMBED_API_URL"></p>
+<p><label for="embed_api_key">Provider API key (write-only, currently {ks})</label></p>
+<p><input type="password" id="embed_api_key" name="embed_api_key" autocomplete="new-password" spellcheck="false" placeholder="leave blank to keep"></p>
+<p><label><input type="checkbox" name="embed_api_key_clear" value="1"> Remove the stored key</label></p>"#,
+        bmax = bsmcp_common::settings::EMBED_BATCH_MAX,
+        dmax = bsmcp_common::settings::EMBED_DELAY_MAX_MS,
+        b = num(e.batch_size.map(u64::from)),
+        d = num(e.delay_ms),
+        u = esc(e.api_url.as_deref().unwrap_or("")),
+        ks = key_state,
     )
 }
 
@@ -466,5 +632,255 @@ mod tests {
         let form: SettingsForm = serde_urlencoded::from_str(body)
             .expect("form must tolerate legacy indexed_shelves field");
         assert_eq!(form.cascade_stage1.as_deref(), Some("4"));
+    }
+
+    // --- Issue #48: embedder settings, end to end through the handler ---
+
+    use crate::admin_2fa::tests::{body, code_now, enrol, new_state, peer, post_headers, Buf};
+    use crate::admin_2fa::Mode;
+
+    const KEY: &str = "sk-SENTINEL-provider-key-123";
+
+    async fn session(s: &AppState, id: &str, otp: bool) -> HeaderMap {
+        let sid = issue_settings_session(&s.settings_sessions, id, "sec", otp).await;
+        let mut h = post_headers();
+        h.insert(
+            header::COOKIE,
+            format!("{SETTINGS_COOKIE_NAME}={sid}").parse().unwrap(),
+        );
+        h
+    }
+
+    async fn save(s: &AppState, h: HeaderMap, form: &str) -> Response {
+        let f: SettingsForm = serde_urlencoded::from_str(form).unwrap();
+        handle_settings_post(State(s.clone()), peer("203.0.113.9"), h, Form(f)).await
+    }
+
+    const GOOD: &str = "embed_batch_size=8&embed_delay_ms=5&embed_api_url=https%3A%2F%2Fapi.example.com&embed_api_key=sk-SENTINEL-provider-key-123";
+
+    #[tokio::test]
+    async fn admin_save_persists_and_applies_without_restart() {
+        let s = new_state(Mode::Off);
+        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let g = s.db.get_global_settings().await.unwrap();
+        assert_eq!((g.embed.batch_size, g.embed.delay_ms), (Some(8), Some(5)));
+        assert_eq!(g.embed.api_url.as_deref(), Some("https://api.example.com"));
+        assert_eq!(
+            s.db.get_embed_api_key().await.unwrap().as_deref(),
+            Some(KEY)
+        );
+        // A second save without the key field keeps the key; a blank batch reverts to env.
+        let r = save(&s, session(&s, "admin", false).await, "embed_batch_size=").await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let g = s.db.get_global_settings().await.unwrap();
+        assert_eq!((g.embed.batch_size, g.embed.delay_ms), (None, Some(5)));
+        assert_eq!(
+            s.db.get_embed_api_key().await.unwrap().as_deref(),
+            Some(KEY)
+        );
+        // Explicit removal.
+        save(
+            &s,
+            session(&s, "admin", false).await,
+            "embed_api_key_clear=1",
+        )
+        .await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_values_are_rejected_clearly_and_nothing_is_saved() {
+        let s = new_state(Mode::Off);
+        for (bad, msg) in [
+            ("embed_batch_size=0", "Batch size"),
+            ("embed_batch_size=abc", "whole number"),
+            ("embed_delay_ms=-1", "whole number"),
+            ("embed_delay_ms=999999", "Delay"),
+            ("embed_api_url=ftp%3A%2F%2Fx.example", "http(s)"),
+            ("embed_api_key=has%20space", "API key"),
+            // One bad field voids the whole save, including the good ones.
+            ("embed_batch_size=3&embed_delay_ms=999999", "Delay"),
+        ] {
+            let r = save(&s, session(&s, "admin", false).await, bad).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let b = body(r).await;
+            assert!(b.contains(msg), "{bad}: {b}");
+            assert!(!b.contains("has space"));
+        }
+        let g = s.db.get_global_settings().await.unwrap();
+        assert_eq!(g.embed, EmbedSettings::default());
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn non_admin_and_cross_origin_cannot_change_embed_settings() {
+        let s = new_state(Mode::Off);
+        let r = save(&s, session(&s, "user-1", false).await, GOOD).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER); // silently dropped, like every field
+        assert_eq!(
+            s.db.get_global_settings().await.unwrap().embed,
+            EmbedSettings::default()
+        );
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+        // Wrong Origin: refused before the session is even consulted.
+        let mut h = session(&s, "admin", false).await;
+        h.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+        assert_eq!(save(&s, h, GOOD).await.status(), StatusCode::FORBIDDEN);
+        // No session: bounced to login.
+        let r = save(&s, post_headers(), GOOD).await;
+        assert_eq!(r.headers()[header::LOCATION], AUTHORIZE_REDIRECT);
+        assert_eq!(
+            s.db.get_global_settings().await.unwrap().embed,
+            EmbedSettings::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_save_requires_fresh_otp_when_2fa_enrolled() {
+        let s = new_state(Mode::Required);
+        let (secret, _) = enrol(&s, "admin").await;
+        // Session without a recent second factor: refused, nothing stored.
+        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            s.db.get_global_settings().await.unwrap().embed,
+            EmbedSettings::default()
+        );
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+        // A valid code in the form is accepted once...
+        let with_otp = format!("{GOOD}&otp={}", code_now(&secret, 1));
+        let r = save(&s, session(&s, "admin", false).await, &with_otp).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(s.db.get_embed_api_key().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn secret_is_never_rendered_or_logged() {
+        let buf = Buf::default();
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let _g = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(buf.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let s = new_state(Mode::Off);
+        let r = save(&s, session(&s, "admin-SENTINEL", false).await, GOOD).await;
+        assert!(!body(r).await.contains(KEY));
+        // Rejected save echoing a bad key must not reflect it either.
+        let r = save(
+            &s,
+            session(&s, "admin-SENTINEL", false).await,
+            "embed_api_key=bad%20KEY-SENTINEL",
+        )
+        .await;
+        assert!(!body(r).await.contains("KEY-SENTINEL"));
+        // The page shows set/unset only.
+        let g = s.db.get_global_settings().await.unwrap();
+        let section = render_embed_section(&g.embed, Some(true));
+        crate::admin_ui::test_util::assert_clean(&section);
+        assert!(section.contains("currently set") && !section.contains(KEY));
+        assert!(section.contains(r#"type="password""#) && !section.contains("value=\"sk-"));
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("settings-save") && out.contains("embed_api_key"),
+            "{out}"
+        );
+        for needle in [KEY, "KEY-SENTINEL", "admin-SENTINEL"] {
+            assert!(!out.contains(needle), "log leaked {needle}: {out}");
+        }
+        // Serialising the settings never carries the key (it is not a field).
+        assert!(!serde_json::to_string(&g).unwrap().contains("sk-"));
+    }
+
+    fn test_state_with_path() -> (AppState, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("bsmcp-s48-{}.db", uuid::Uuid::new_v4()));
+        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
+            &path,
+            "test-encryption-key-thirty-two-chars-long",
+        ));
+        let mut s = new_state(Mode::Off);
+        s.db = db;
+        (s, path)
+    }
+
+    #[tokio::test]
+    async fn key_write_failure_reports_partial_save() {
+        let (s, path) = test_state_with_path();
+        s.db.get_global_settings().await.unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "ALTER TABLE global_settings DROP COLUMN embed_api_key_enc",
+                [],
+            )
+            .unwrap();
+        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let b = body(r).await;
+        assert!(
+            b.contains("Settings saved") && b.contains("NOT saved"),
+            "{b}"
+        );
+        assert!(!b.contains(KEY));
+        assert_eq!(
+            s.db.get_global_settings().await.unwrap().embed.batch_size,
+            Some(8)
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn changing_api_host_drops_stored_key_unless_replaced() {
+        let s = new_state(Mode::Off);
+        save(&s, session(&s, "admin", false).await, GOOD).await;
+        // Same host (path/case differ): key kept.
+        save(
+            &s,
+            session(&s, "admin", false).await,
+            "embed_api_url=https%3A%2F%2FAPI.example.com%2Fv2",
+        )
+        .await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_some());
+        // New host, no new key: key removed.
+        save(
+            &s,
+            session(&s, "admin", false).await,
+            "embed_api_url=https%3A%2F%2Fother.example.com",
+        )
+        .await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+        // New host with a new key in the same save: key stored.
+        save(&s, session(&s, "admin", false).await, GOOD).await;
+        let f = "embed_api_url=https%3A%2F%2Fthird.example.com&embed_api_key=sk-new-key";
+        save(&s, session(&s, "admin", false).await, f).await;
+        assert_eq!(
+            s.db.get_embed_api_key().await.unwrap().as_deref(),
+            Some("sk-new-key")
+        );
+        // Clearing the URL (provider default host) also drops the key.
+        save(&s, session(&s, "admin", false).await, "embed_api_url=").await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn apply_embed_form_semantics() {
+        let cur = EmbedSettings {
+            batch_size: Some(4),
+            delay_ms: Some(9),
+            api_url: Some("https://a.example".into()),
+        };
+        let f = |b: &str| serde_urlencoded::from_str::<SettingsForm>(b).unwrap();
+        // Absent keeps, blank clears.
+        let (e, _) = apply_embed_form(&cur, &f("")).unwrap();
+        assert_eq!(e, cur);
+        let (e, _) = apply_embed_form(&cur, &f("embed_delay_ms=&embed_api_url=")).unwrap();
+        assert_eq!((e.batch_size, e.delay_ms, e.api_url), (Some(4), None, None));
     }
 }

@@ -154,6 +154,8 @@ Browser-based admin config page. Token-gated via the `/authorize` form — when 
 
 The page is admin-only — non-admin saves silently drop every field. Surfaces only the precision-cascade pool multipliers + named-scopes (`kb_scopes_json`) map from issue #80. There is no global indexed-shelves cut: the worker walks every visible shelf on every full walk (issue #122), and per-call scoping via `semantic_search`'s `shelf_ids` / `book_ids` / `chapter_ids` / `page_ids` / `scopes` params (issue #80) is the only scope surface. The v0.12.x `hive_shelf_id` + `user_journals_shelf_id` config and the v0.13.0-RC `indexed_shelves` interim are both gone.
 
+**Embedder section (issue #48, admin-only, also hidden from non-admin GETs).** Overrides for `BSMCP_EMBED_BATCH_SIZE` (1-512), `BSMCP_EMBED_DELAY_MS` (0-60000), `BSMCP_EMBED_API_URL` (http/https, no userinfo) and a write-only `BSMCP_EMBED_API_KEY`. Stored in `global_settings` (`embed_settings_json`; the key in `embed_api_key_enc`, AES-GCM under `BSMCP_ENCRYPTION_KEY`, never returned, UI shows set/unset). Env values stay the defaults; a blank field reverts to them. The embedder re-reads batch size + delay via `effective_job_tuning` before every job (no restart); API URL + key are applied only at embedder start (provider objects are built once, restart needed). Provider, model, dims, reranker and `BSMCP_ENCRYPTION_KEY` stay env-only. Saves go through the same Origin, session, admin and 2FA fresh-OTP gates as every other field; each save writes a `bsmcp_audit` event with field names only.
+
 There is no MCP write path for global settings — they must be configured via `/settings` by an admin. Per-user settings have been removed; the server holds no per-caller state beyond OAuth tokens.
 
 ## Auth-gated `/status`
