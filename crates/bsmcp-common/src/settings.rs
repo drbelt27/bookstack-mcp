@@ -235,6 +235,17 @@ impl EmbedSettings {
         Ok(())
     }
 
+    /// Scheme + host + port of the API URL; a stored key must not follow a change of this.
+    pub fn api_origin(&self) -> Option<String> {
+        let u = url::Url::parse(self.api_url.as_deref()?).ok()?;
+        Some(format!(
+            "{}://{}:{}",
+            u.scheme(),
+            u.host_str()?.to_ascii_lowercase(),
+            u.port_or_known_default()?
+        ))
+    }
+
     /// Effective values: override, else the supplied environment default.
     pub fn effective_batch_size(&self, env_default: usize) -> usize {
         self.batch_size.map_or(env_default, |n| n as usize)

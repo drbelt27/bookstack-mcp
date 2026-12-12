@@ -333,8 +333,16 @@ pub async fn handle_settings_post(
         };
         if let Some(v) = key_value {
             if let Err(e) = state.db.set_embed_api_key(v).await {
+                // No shared transaction across the two writes: say so plainly.
+                crate::login_guard::audit(
+                    "settings-save",
+                    "partial",
+                    &format!("{},embed_api_key_not_saved", changed.join(",")),
+                    ip,
+                    Some(&token_id),
+                );
                 return error_response(
-                    format!("Failed to save embed API key: {e}"),
+                    format!("Settings saved; the API key was NOT saved ({e}). Enter it again."),
                     Features::of(&state),
                 );
             }
@@ -425,6 +433,14 @@ fn apply_embed_form(
     e.validate()?;
     let key = if form.embed_api_key_clear.is_some() {
         KeyChange::Clear
+    } else if e.api_origin() != cur.api_origin()
+        && form
+            .embed_api_key
+            .as_deref()
+            .is_none_or(|k| k.trim().is_empty())
+    {
+        // The stored key must never be sent to a different host: drop it.
+        KeyChange::Clear
     } else {
         match form.embed_api_key.as_deref().map(str::trim) {
             None | Some("") => KeyChange::Keep,
@@ -459,7 +475,7 @@ fn render_embed_section(e: &EmbedSettings, key_set: Option<bool>) -> String {
     };
     format!(
         r#"<h2>Embedder</h2>
-<p class="help">Overrides for the environment defaults; a blank field reverts to the default. Batch size and delay apply from the next embed job, no restart. API URL and key are read when the embedder starts, so they need an embedder restart. The provider, model and <code>BSMCP_ENCRYPTION_KEY</code> stay environment-only.</p>
+<p class="help">Overrides for the environment defaults; a blank field reverts to the default. Batch size and delay apply from the next embed job, no restart. API URL and key are read when the embedder starts, so they need an embedder restart. Changing the API URL to a different host removes the stored key unless you enter a new one in the same save. The provider, model and <code>BSMCP_ENCRYPTION_KEY</code> stay environment-only.</p>
 <p><label for="embed_batch_size">Batch size (1-{bmax})</label></p>
 <p><input type="number" id="embed_batch_size" name="embed_batch_size" min="1" max="{bmax}" value="{b}" placeholder="BSMCP_EMBED_BATCH_SIZE"></p>
 <p><label for="embed_delay_ms">Delay between batches, ms (0-{dmax})</label></p>
@@ -781,6 +797,76 @@ mod tests {
         }
         // Serialising the settings never carries the key (it is not a field).
         assert!(!serde_json::to_string(&g).unwrap().contains("sk-"));
+    }
+
+    fn test_state_with_path() -> (AppState, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("bsmcp-s48-{}.db", uuid::Uuid::new_v4()));
+        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
+            &path,
+            "test-encryption-key-thirty-two-chars-long",
+        ));
+        let mut s = new_state(Mode::Off);
+        s.db = db;
+        (s, path)
+    }
+
+    #[tokio::test]
+    async fn key_write_failure_reports_partial_save() {
+        let (s, path) = test_state_with_path();
+        s.db.get_global_settings().await.unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "ALTER TABLE global_settings DROP COLUMN embed_api_key_enc",
+                [],
+            )
+            .unwrap();
+        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let b = body(r).await;
+        assert!(
+            b.contains("Settings saved") && b.contains("NOT saved"),
+            "{b}"
+        );
+        assert!(!b.contains(KEY));
+        assert_eq!(
+            s.db.get_global_settings().await.unwrap().embed.batch_size,
+            Some(8)
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn changing_api_host_drops_stored_key_unless_replaced() {
+        let s = new_state(Mode::Off);
+        save(&s, session(&s, "admin", false).await, GOOD).await;
+        // Same host (path/case differ): key kept.
+        save(
+            &s,
+            session(&s, "admin", false).await,
+            "embed_api_url=https%3A%2F%2FAPI.example.com%2Fv2",
+        )
+        .await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_some());
+        // New host, no new key: key removed.
+        save(
+            &s,
+            session(&s, "admin", false).await,
+            "embed_api_url=https%3A%2F%2Fother.example.com",
+        )
+        .await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+        // New host with a new key in the same save: key stored.
+        save(&s, session(&s, "admin", false).await, GOOD).await;
+        let f = "embed_api_url=https%3A%2F%2Fthird.example.com&embed_api_key=sk-new-key";
+        save(&s, session(&s, "admin", false).await, f).await;
+        assert_eq!(
+            s.db.get_embed_api_key().await.unwrap().as_deref(),
+            Some("sk-new-key")
+        );
+        // Clearing the URL (provider default host) also drops the key.
+        save(&s, session(&s, "admin", false).await, "embed_api_url=").await;
+        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
     }
 
     #[test]
