@@ -50,6 +50,9 @@ crates/
     src/admin.css        The one admin stylesheet (tokens on :root, light/dark)
     src/status_ui.rs     /status body (summary + job tables)
     src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
+    src/login_guard.rs   Per-IP login rate limit + backoff, client-IP resolution
+                         (BSMCP_TRUSTED_PROXIES), /settings kill switch + allowlist,
+                         secret-free login audit events
     src/stdio.rs         `--stdio` mode: MCP over stdin/stdout, env-var creds
                          (BSMCP_BOOKSTACK_TOKEN_ID/SECRET), no DB/port/key;
                          hides `directory` + `prepare_upload` from tools/list

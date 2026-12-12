@@ -13,7 +13,7 @@ use axum::response::Response;
 use bsmcp_common::db::IndexDb;
 use bsmcp_common::settings::hash_token_id;
 
-use crate::admin_ui::{esc, page, respond};
+use crate::admin_ui::{esc, page, respond, Features};
 use crate::doctor::{self, Status};
 use crate::settings_ui;
 use crate::sse::{self, AppState};
@@ -253,20 +253,23 @@ pub async fn handle_checks(State(state): State<AppState>, headers: HeaderMap) ->
             .is_none()
         || !is_admin(&state, &headers).await
     {
-        return crate::admin_ui::forbidden(true);
+        return crate::admin_ui::forbidden(Features::of(&state));
     }
     let Ok(_guard) = RUNNING.try_lock() else {
-        return checks_page("<p>Diagnostics already running, try again shortly.</p>".into());
+        return checks_page(
+            Features::of(&state),
+            "<p>Diagnostics already running, try again shortly.</p>".into(),
+        );
     };
     let checks = doctor::collect_checks().await;
-    checks_page(render_checks(&checks))
+    checks_page(Features::of(&state), render_checks(&checks))
 }
 
-fn checks_page(inner: String) -> Response {
+fn checks_page(feat: Features, inner: String) -> Response {
     let body = format!(r#"<h1>Diagnostics</h1><p><a href="/status">Back to status</a></p>{inner}"#);
     respond(
         StatusCode::OK,
-        page(Some("/status"), true, "Diagnostics", "", &body),
+        page(Some("/status"), feat, "Diagnostics", "", &body),
     )
 }
 
@@ -365,7 +368,7 @@ mod tests {
         }];
         let h = crate::admin_ui::page(
             Some("/status"),
-            true,
+            Features::ALL,
             "Diagnostics",
             "",
             &render_checks(&checks),

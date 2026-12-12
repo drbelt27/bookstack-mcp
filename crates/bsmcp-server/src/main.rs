@@ -1,6 +1,7 @@
 mod admin_ui;
 mod auth_guard;
 mod doctor;
+mod login_guard;
 mod mcp;
 mod migrate;
 mod oauth;
@@ -17,9 +18,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
-use axum::response::{IntoResponse, Json};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
 use axum::{routing::get, Router};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -273,7 +274,7 @@ async fn main() {
     let max_sessions_per_token = sse::max_sessions_per_token_from_env();
     tracing::info!(max_sessions_per_token, "session_cap_resolved");
 
-    let state = sse::AppState::new(
+    let mut state = sse::AppState::new(
         backend,
         db,
         index_db.clone(),
@@ -284,6 +285,12 @@ async fn main() {
         timezone,
         max_sessions_per_token,
     );
+    state.net = Arc::new(login_guard::NetConfig::from_env().unwrap_or_else(|e| {
+        // Fail closed: never start with a security setting we could not parse.
+        tracing::error!(error = %e, "net_config_invalid");
+        eprintln!("FATAL: {e}");
+        std::process::exit(1);
+    }));
     state.spawn_cleanup();
     state.spawn_backup();
     settings_ui::spawn_settings_cleanup(state.settings_sessions.clone());
@@ -310,18 +317,14 @@ async fn main() {
         )
         .route("/token", axum::routing::post(oauth::handle_token))
         .route("/register", axum::routing::post(oauth::handle_register))
-        .route(
-            "/settings",
-            get(settings_ui::handle_settings_get).post(settings_ui::handle_settings_post),
-        )
-        .route(
-            "/settings/probe",
-            get(settings_ui::handle_settings_probe_get)
-                .post(settings_ui::handle_settings_probe_post),
-        )
         .route("/assets/admin.css", get(admin_ui::handle_css))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }));
-    tracing::info!(route = "/settings", "settings_ui_active");
+    if state.net.settings_enabled() {
+        app = app.merge(settings_routes(&state));
+        tracing::info!(route = "/settings", "settings_ui_active");
+    } else {
+        tracing::info!("settings_ui_disabled (BSMCP_SETTINGS_ENABLED=false)");
+    }
 
     // Staging upload endpoint for file uploads (50MB limit)
     app = app.route(
@@ -335,19 +338,7 @@ async fn main() {
     if state.semantic.is_some() {
         app = app
             .route("/webhooks/bookstack", axum::routing::post(handle_webhook))
-            .route("/status", get(handle_status))
-            .route(
-                "/status/checks",
-                axum::routing::post(status_system::handle_checks),
-            )
-            .route(
-                "/jobs/embed/{id}/cancel",
-                axum::routing::post(handle_cancel_embed_job),
-            )
-            .route(
-                "/jobs/index/{id}/cancel",
-                axum::routing::post(handle_cancel_index_job),
-            );
+            .merge(status_routes(&state));
         tracing::info!(route = "/webhooks/bookstack", "semantic_webhook_active");
         tracing::info!(
             route = "/status",
@@ -381,7 +372,12 @@ async fn main() {
     tracing::info!(addr = %addr, "server_listening");
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 /// Webhook handler for BookStack page change events.
@@ -538,24 +534,37 @@ async fn handle_cancel_embed_job(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if let Some(r) = admin_ui::mutation_gate(bearer_ok, cookie_ok, &headers, &state.known_urls) {
+    if let Some(r) = admin_ui::mutation_gate(
+        bearer_ok,
+        cookie_ok,
+        &headers,
+        &state.known_urls,
+        admin_ui::Features::of(&state),
+    ) {
         return r;
     }
     let semantic = match &state.semantic {
         Some(s) => s,
-        None => return admin_ui::notice(StatusCode::NOT_FOUND, false, "Not found", ""),
+        None => {
+            return admin_ui::notice(
+                StatusCode::NOT_FOUND,
+                admin_ui::Features::of(&state),
+                "Not found",
+                "",
+            )
+        }
     };
     if let Err(e) = semantic.cancel_embed_job(id).await {
         tracing::error!(job_id = id, error = %e, "cancel_embed_job_failed");
-        return cancel_failed(&e.to_string());
+        return cancel_failed(&e.to_string(), admin_ui::Features::of(&state));
     }
     admin_ui::redirect("/status")
 }
 
-fn cancel_failed(e: &str) -> axum::response::Response {
+fn cancel_failed(e: &str, feat: admin_ui::Features) -> axum::response::Response {
     admin_ui::notice(
         StatusCode::INTERNAL_SERVER_ERROR,
-        true,
+        feat,
         "Cancel failed",
         &format!(r#"<p class="bad">{}</p>"#, admin_ui::esc(e)),
     )
@@ -575,14 +584,100 @@ async fn handle_cancel_index_job(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if let Some(r) = admin_ui::mutation_gate(bearer_ok, cookie_ok, &headers, &state.known_urls) {
+    if let Some(r) = admin_ui::mutation_gate(
+        bearer_ok,
+        cookie_ok,
+        &headers,
+        &state.known_urls,
+        admin_ui::Features::of(&state),
+    ) {
         return r;
     }
     if let Err(e) = state.index_db.cancel_index_job(id).await {
         tracing::error!(job_id = id, error = %e, "cancel_index_job_failed");
-        return cancel_failed(&e.to_string());
+        return cancel_failed(&e.to_string(), admin_ui::Features::of(&state));
     }
     admin_ui::redirect("/status")
+}
+
+/// `/settings` behind the IP allowlist gate (registered only when enabled).
+fn settings_routes(state: &sse::AppState) -> Router<sse::AppState> {
+    Router::new()
+        .route(
+            "/settings",
+            get(settings_ui::handle_settings_get).post(settings_ui::handle_settings_post),
+        )
+        .route(
+            "/settings/probe",
+            get(settings_ui::handle_settings_probe_get)
+                .post(settings_ui::handle_settings_probe_post),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            settings_ip_gate,
+        ))
+}
+
+/// `/status`, `/status/checks` and the job cancel routes, behind the
+/// settings-cookie gate. Each handler adds its own auth, and the POSTs add
+/// the Origin check (`admin_ui::mutation_gate` / `handle_checks`).
+fn status_routes(state: &sse::AppState) -> Router<sse::AppState> {
+    Router::new()
+        .route("/status", get(handle_status))
+        .route(
+            "/status/checks",
+            axum::routing::post(status_system::handle_checks),
+        )
+        .route(
+            "/jobs/embed/{id}/cancel",
+            axum::routing::post(handle_cancel_embed_job),
+        )
+        .route(
+            "/jobs/index/{id}/cancel",
+            axum::routing::post(handle_cancel_index_job),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            settings_cookie_gate,
+        ))
+}
+
+/// Allowlist gate for the `/settings` routes (they are only registered when
+/// the UI is enabled).
+async fn settings_ip_gate(
+    State(state): State<sse::AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let ip = state.net.client_ip(peer.ip(), req.headers());
+    match oauth::settings_gate(&state, ip) {
+        // Same status as #51's gate, but as an admin page with the security headers.
+        Some(r) => admin_ui::notice(
+            r.status(),
+            admin_ui::Features::of(&state),
+            "Not available",
+            "<p>This page is not available from here.</p>",
+        ),
+        None => next.run(req).await,
+    }
+}
+
+/// Settings cookie counts only when the settings UI is enabled and the
+/// client IP passes the `/settings` allowlist; otherwise the cookie is
+/// dropped so only Bearer auth remains. Layered on the `/status` + `/jobs`
+/// routes.
+async fn settings_cookie_gate(
+    State(state): State<sse::AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let ip = state.net.client_ip(peer.ip(), req.headers());
+    if !state.net.settings_enabled() || !state.net.settings_ip_allowed(ip) {
+        req.headers_mut().remove(header::COOKIE);
+    }
+    next.run(req).await
 }
 
 async fn handle_status(
@@ -601,15 +696,23 @@ async fn handle_status(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
+    let feat = admin_ui::Features::of(&state);
     let notice = |status: StatusCode, title: &str, body: &str| {
-        let html = admin_ui::page(Some("/status"), true, title, "", body);
+        let html = admin_ui::page(Some("/status"), feat, title, "", body);
         admin_ui::respond(status, html)
     };
     if !bearer_ok && !cookie_ok {
         return notice(
             StatusCode::UNAUTHORIZED,
             "Unauthorized",
-            r#"<h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token or sign in via <a href="/settings">/settings</a> first.</p>"#,
+            &format!(
+                "<h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token{}.</p>",
+                if state.net.settings_enabled() {
+                    r#" or sign in via <a href="/settings">/settings</a> first"#
+                } else {
+                    ""
+                }
+            ),
         );
     }
 
@@ -675,7 +778,7 @@ async fn handle_status(
         &jobs,
         &index_jobs,
     );
-    let html = admin_ui::page(Some("/status"), true, "Status", auto_refresh, &body);
+    let html = admin_ui::page(Some("/status"), feat, "Status", auto_refresh, &body);
     admin_ui::respond(StatusCode::OK, html)
 }
 
@@ -753,5 +856,265 @@ async fn run_migration(args: &[String]) {
             eprintln!("\nMigration failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// Serve `/settings` (behind `settings_ip_gate`) and `/status` echoing
+    /// whether a Cookie header arrived (behind `settings_cookie_gate`), with
+    /// the given net config, and return the base URL. The client is
+    /// 127.0.0.1.
+    async fn serve(net: login_guard::NetConfig) -> String {
+        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
+            &std::env::temp_dir().join(format!("bsmcp-gate-{}.db", uuid::Uuid::new_v4())),
+            "test-encryption-key-thirty-two-chars-long",
+        ));
+        let mut state = sse::AppState::new(
+            BackendConfig::new(
+                bsmcp_common::backend::BackendKind::BookStack,
+                "http://127.0.0.1:1",
+                None,
+            ),
+            db.clone(),
+            db,
+            Vec::new(),
+            None,
+            PathBuf::new(),
+            None,
+            Arc::new(TimezoneConfig::from_env()),
+            5,
+        );
+        state.net = Arc::new(net);
+        let settings = Router::new()
+            .route("/settings", get(|| async { "settings" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                settings_ip_gate,
+            ));
+        let status = Router::new()
+            .route(
+                "/status",
+                get(|h: HeaderMap| async move { h.contains_key(header::COOKIE).to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                settings_cookie_gate,
+            ));
+        let app = settings.merge(status).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        base
+    }
+
+    async fn fetch(base: &str, path: &str) -> (u16, String) {
+        let r = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .header("cookie", "settings_session=abc")
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn settings_route_allows_listed_ip_and_denies_others() {
+        let ok = serve(login_guard::NetConfig::from_vars(None, None, Some("127.0.0.0/8")).unwrap())
+            .await;
+        assert_eq!(fetch(&ok, "/settings").await.0, 200);
+        let denied =
+            serve(login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap()).await;
+        assert_eq!(fetch(&denied, "/settings").await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn status_cookie_is_stripped_unless_settings_allowed_for_this_ip() {
+        let allowed = serve(login_guard::NetConfig::default()).await;
+        assert_eq!(fetch(&allowed, "/status").await, (200, "true".into()));
+        let denied =
+            serve(login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap()).await;
+        assert_eq!(fetch(&denied, "/status").await, (200, "false".into()));
+        let disabled =
+            serve(login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap()).await;
+        assert_eq!(fetch(&disabled, "/status").await, (200, "false".into()));
+    }
+
+    /// The real `settings_routes` + `status_routes` (gates and handlers) with
+    /// the given net config. Returns (base url, valid settings-session cookie).
+    async fn serve_admin(net: login_guard::NetConfig) -> (String, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
+            &std::env::temp_dir().join(format!("bsmcp-admin-{}.db", uuid::Uuid::new_v4())),
+            "test-encryption-key-thirty-two-chars-long",
+        ));
+        let mut state = sse::AppState::new(
+            BackendConfig::new(
+                bsmcp_common::backend::BackendKind::BookStack,
+                "http://127.0.0.1:1",
+                None,
+            ),
+            db.clone(),
+            db,
+            vec![base.clone()],
+            None,
+            PathBuf::new(),
+            None,
+            Arc::new(TimezoneConfig::from_env()),
+            5,
+        );
+        state.net = Arc::new(net);
+        let sid =
+            settings_ui::issue_settings_session(&state.settings_sessions, "id", "secret").await;
+        let app = settings_routes(&state)
+            .merge(status_routes(&state))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        (base, format!("{}={sid}", settings_ui::SETTINGS_COOKIE_NAME))
+    }
+
+    struct Reply {
+        status: u16,
+        headers: reqwest::header::HeaderMap,
+        body: String,
+    }
+
+    async fn send(
+        method: reqwest::Method,
+        base: &str,
+        path: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> Reply {
+        let c = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut r = c.request(method, format!("{base}{path}"));
+        if let Some(v) = cookie {
+            r = r.header("cookie", v);
+        }
+        if let Some(v) = origin {
+            r = r.header("origin", v);
+        }
+        let r = r.send().await.unwrap();
+        Reply {
+            status: r.status().as_u16(),
+            headers: r.headers().clone(),
+            body: r.text().await.unwrap(),
+        }
+    }
+
+    fn assert_admin_headers(r: &Reply) {
+        let h = &r.headers;
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'") && !csp.contains("unsafe-inline"));
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["cache-control"], "no-store");
+        assert_eq!(h["x-frame-options"], "DENY");
+    }
+
+    const CANCEL: &str = "/jobs/index/1/cancel";
+
+    #[tokio::test]
+    async fn cancel_and_checks_need_origin_for_cookie_callers() {
+        let (base, cookie) = serve_admin(login_guard::NetConfig::default()).await;
+        for path in [CANCEL, "/jobs/embed/1/cancel", "/status/checks"] {
+            let r = send(
+                reqwest::Method::POST,
+                &base,
+                path,
+                Some(&cookie),
+                Some("https://evil.example.com"),
+            )
+            .await;
+            assert_eq!(r.status, 403, "{path}: cross-origin cookie POST");
+            assert_admin_headers(&r);
+            let r = send(reqwest::Method::POST, &base, path, Some(&cookie), None).await;
+            assert_eq!(r.status, 403, "{path}: cookie POST without Origin");
+        }
+        // Same origin passes both #51's cookie gate and the Origin gate.
+        let r = send(
+            reqwest::Method::POST,
+            &base,
+            CANCEL,
+            Some(&cookie),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(r.status, 303, "{}", r.body);
+        assert_eq!(r.headers["location"], "/status");
+        assert_admin_headers(&r);
+    }
+
+    #[tokio::test]
+    async fn cookie_is_dropped_by_settings_gates_before_the_origin_gate() {
+        // IP not allowed for /settings: #51's cookie gate strips the cookie, so 401 not 303.
+        let denied = login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap();
+        let (base, cookie) = serve_admin(denied).await;
+        let r = send(
+            reqwest::Method::POST,
+            &base,
+            CANCEL,
+            Some(&cookie),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(r.status, 401);
+        assert_admin_headers(&r);
+        // /settings itself is refused by the IP gate, as an admin page with headers.
+        let r = send(
+            reqwest::Method::GET,
+            &base,
+            "/settings",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 403);
+        assert_admin_headers(&r);
+        // Settings disabled: same 401, and nothing on the page links to /settings.
+        let off = login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap();
+        let (base, cookie) = serve_admin(off).await;
+        let r = send(
+            reqwest::Method::POST,
+            &base,
+            CANCEL,
+            Some(&cookie),
+            Some(&base),
+        )
+        .await;
+        assert_eq!(r.status, 401);
+        assert!(!r.body.contains("/settings"), "{}", r.body);
+        let r = send(reqwest::Method::GET, &base, "/status", None, None).await;
+        assert_eq!(r.status, 401);
+        assert_admin_headers(&r);
+        assert!(!r.body.contains("/settings"), "{}", r.body);
+        assert!(r.body.contains("Bearer"));
+    }
+
+    #[tokio::test]
+    async fn status_401_links_settings_only_when_enabled() {
+        let (base, _) = serve_admin(login_guard::NetConfig::default()).await;
+        let r = send(reqwest::Method::GET, &base, "/status", None, None).await;
+        assert_eq!(r.status, 401);
+        assert!(r.body.contains(r#"href="/settings""#));
     }
 }

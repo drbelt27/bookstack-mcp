@@ -84,8 +84,10 @@ pub struct AppState {
     pub auth_codes: Arc<RwLock<HashMap<String, AuthCode>>>,
     pub db: Arc<dyn DbBackend>,
     pub known_urls: Vec<String>,
-    pub authorize_rate_limit: Arc<Mutex<RateLimit>>,
-    pub register_rate_limit: Arc<Mutex<RateLimit>>,
+    pub authorize_guard: Arc<crate::login_guard::LoginGuard>,
+    pub register_guard: Arc<crate::login_guard::LoginGuard>,
+    /// Trusted proxies + /settings gating; `main` overrides the default.
+    pub net: Arc<crate::login_guard::NetConfig>,
     streamable_rate_limits: Arc<RwLock<HashMap<String, Arc<Mutex<RateLimit>>>>>,
     streamable_sessions: Arc<RwLock<HashMap<String, Instant>>>,
     /// Verdict memory + cap on distinct bad credentials, see `auth_guard`.
@@ -177,8 +179,9 @@ impl AppState {
             auth_codes: Arc::new(RwLock::new(HashMap::new())),
             db,
             known_urls,
-            authorize_rate_limit: Arc::new(Mutex::new(RateLimit::new(20))),
-            register_rate_limit: Arc::new(Mutex::new(RateLimit::new(10))),
+            authorize_guard: Arc::new(crate::login_guard::LoginGuard::new(20)),
+            register_guard: Arc::new(crate::login_guard::LoginGuard::new(10)),
+            net: Arc::new(crate::login_guard::NetConfig::default()),
             streamable_rate_limits: Arc::new(RwLock::new(HashMap::new())),
             streamable_sessions: Arc::new(RwLock::new(HashMap::new())),
             auth_guard: Arc::new(AuthGuard::new()),
@@ -205,6 +208,8 @@ impl AppState {
         let auth_codes = self.auth_codes.clone();
         let db = self.db.clone();
         let streamable_rate_limits = self.streamable_rate_limits.clone();
+        let (authorize_guard, register_guard) =
+            (self.authorize_guard.clone(), self.register_guard.clone());
         let streamable_sessions = self.streamable_sessions.clone();
         let staging_clone = self.staging.clone();
         tokio::spawn(async move {
@@ -234,6 +239,8 @@ impl AppState {
                         }
                     });
                 }
+                authorize_guard.cleanup(Instant::now());
+                register_guard.cleanup(Instant::now());
                 {
                     let mut ss = streamable_sessions.write().await;
                     ss.retain(|_, created| created.elapsed() < SESSION_TTL);
@@ -972,6 +979,99 @@ mod tests {
         handle_streamable(State(state.clone()), headers, body.to_string())
             .await
             .status()
+    }
+
+    async fn login(
+        state: &AppState,
+        peer: &str,
+        cred: (&str, &str),
+        settings: bool,
+    ) -> axum::response::Response {
+        let ret = if settings { "&return_to=/settings" } else { "" };
+        let body = format!(
+            "token_id={}&token_secret={}&response_type=code&client_id=c&redirect_uri=http://x/cb{ret}",
+            cred.0, cred.1
+        );
+        let form = serde_urlencoded::from_str(&body).unwrap();
+        let peer = std::net::SocketAddr::new(peer.parse().unwrap(), 4000);
+        crate::oauth::handle_authorize_submit(
+            State(state.clone()),
+            axum::extract::ConnectInfo(peer),
+            HeaderMap::new(),
+            axum::Form(form),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn failed_logins_block_only_that_ip_and_success_still_works_elsewhere() {
+        let (state, _) = counting_state().await;
+        for _ in 0..5 {
+            let r = login(&state, "203.0.113.1", ("tid", "bad"), true).await;
+            assert_ne!(r.status(), StatusCode::FOUND);
+        }
+        let blocked = login(&state, "203.0.113.1", ("tid", "good"), true).await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().contains_key("retry-after"));
+        let other = login(&state, "203.0.113.2", ("tid", "good"), true).await;
+        assert_eq!(other.status(), StatusCode::FOUND);
+    }
+
+    #[tokio::test]
+    async fn register_is_limited_per_ip() {
+        let (state, _) = counting_state().await;
+        let call = |ip: &'static str| {
+            let state = state.clone();
+            async move {
+                crate::oauth::handle_register(
+                    State(state),
+                    axum::extract::ConnectInfo(std::net::SocketAddr::new(ip.parse().unwrap(), 1)),
+                    HeaderMap::new(),
+                    "{}".to_string(),
+                )
+                .await
+                .status()
+            }
+        };
+        for _ in 0..10 {
+            assert_eq!(call("203.0.113.1").await, StatusCode::CREATED);
+        }
+        assert_eq!(call("203.0.113.1").await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(call("203.0.113.2").await, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn backend_unavailable_does_not_count_as_a_failed_login() {
+        let app = axum::Router::new().route(
+            "/api/books",
+            axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut state, _) = counting_state().await;
+        state.backend = BackendConfig::new(BackendKind::BookStack, &base, None);
+        for _ in 0..(crate::login_guard::FAIL_THRESHOLD + 3) {
+            let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
+            assert_ne!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_or_restricted_settings_flow_is_refused() {
+        let (mut state, _) = counting_state().await;
+        state.net =
+            Arc::new(crate::login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap());
+        let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        state.net = Arc::new(
+            crate::login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap(),
+        );
+        let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // OAuth (non-settings) login is unaffected by the settings allowlist.
+        let r = login(&state, "203.0.113.1", ("tid", "good"), false).await;
+        assert_eq!(r.status(), StatusCode::FOUND);
     }
 
     #[tokio::test]

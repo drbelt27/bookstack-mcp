@@ -183,7 +183,7 @@ pub fn render_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin_ui::{page, test_util::assert_clean};
+    use crate::admin_ui::{page, test_util::assert_clean, Features};
 
     fn embed(status: &str, scope: &str) -> EmbedJob {
         EmbedJob {
@@ -213,7 +213,7 @@ mod tests {
             &[embed("running", "<script>x</script>")],
             &[],
         );
-        let h = page(Some("/status"), true, "Status", "", &body);
+        let h = page(Some("/status"), Features::ALL, "Status", "", &body);
         assert_clean(&h);
         assert!(h.contains(r#"href="/status" aria-current="page""#));
         assert!(h.contains("&lt;script&gt;"));

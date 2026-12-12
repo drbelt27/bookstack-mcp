@@ -8,10 +8,36 @@
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 
-/// (path, label, needs semantic search enabled). Only pages that exist.
-const NAV: &[(&str, &str, bool)] = &[
-    ("/settings", "Settings", false),
-    ("/status", "Status", true),
+/// What this deployment exposes. A nav row is shown only when its route is
+/// actually registered, so the menu never links to a 404.
+#[derive(Clone, Copy)]
+pub struct Features {
+    /// Semantic search on: `/status` and the job routes exist.
+    pub semantic: bool,
+    /// `BSMCP_SETTINGS_ENABLED`: `/settings` exists.
+    pub settings: bool,
+}
+
+impl Features {
+    #[cfg(test)]
+    pub const ALL: Features = Features {
+        semantic: true,
+        settings: true,
+    };
+
+    pub fn of(state: &crate::sse::AppState) -> Self {
+        Features {
+            semantic: state.semantic.is_some(),
+            settings: state.net.settings_enabled(),
+        }
+    }
+}
+
+/// (path, label, shown when). Only pages that exist; add a row per new page.
+type Shown = fn(&Features) -> bool;
+const NAV: &[(&str, &str, Shown)] = &[
+    ("/settings", "Settings", |f| f.settings),
+    ("/status", "Status", |f| f.semantic),
 ];
 
 const CSS: &str = include_str!("admin.css");
@@ -28,10 +54,10 @@ pub fn esc(s: &str) -> String {
 
 /// Full page. `current` is the nav path to mark with `aria-current`;
 /// `head` is extra trusted `<head>` markup (e.g. a meta refresh).
-pub fn page(current: Option<&str>, semantic: bool, title: &str, head: &str, body: &str) -> String {
+pub fn page(current: Option<&str>, feat: Features, title: &str, head: &str, body: &str) -> String {
     let nav: String = NAV
         .iter()
-        .filter(|(_, _, needs_semantic)| semantic || !needs_semantic)
+        .filter(|(_, _, shown)| shown(&feat))
         .map(|(path, label, _)| {
             let cur = if current == Some(path) {
                 r#" aria-current="page""#
@@ -95,24 +121,29 @@ pub fn redirect(to: &str) -> Response {
 }
 
 /// Error/notice page inside the shell. `msg` is trusted HTML (escape dynamic parts).
-pub fn notice(status: StatusCode, semantic: bool, title: &str, msg: &str) -> Response {
+pub fn notice(status: StatusCode, feat: Features, title: &str, msg: &str) -> Response {
     let body = format!("<h1>{}</h1>{msg}", esc(title));
-    respond(status, page(None, semantic, title, "", &body))
+    respond(status, page(None, feat, title, "", &body))
 }
 
-pub fn unauthorized(semantic: bool) -> Response {
+pub fn unauthorized(feat: Features) -> Response {
+    let signin = if feat.settings {
+        r#" Sign in via <a href="/settings">/settings</a> or send a Bearer token."#
+    } else {
+        " Send a Bearer token."
+    };
     notice(
         StatusCode::UNAUTHORIZED,
-        semantic,
+        feat,
         "Unauthorized",
-        r#"<p>Authentication is required. Sign in via <a href="/settings">/settings</a> or send a Bearer token.</p>"#,
+        &format!("<p>Authentication is required.{signin}</p>"),
     )
 }
 
-pub fn forbidden(semantic: bool) -> Response {
+pub fn forbidden(feat: Features) -> Response {
     notice(
         StatusCode::FORBIDDEN,
-        semantic,
+        feat,
         "Forbidden",
         "<p>This request was refused (cross-origin, or not an admin).</p>",
     )
@@ -126,15 +157,16 @@ pub fn mutation_gate(
     cookie_ok: bool,
     headers: &axum::http::HeaderMap,
     known_urls: &[String],
+    feat: Features,
 ) -> Option<Response> {
     if bearer_ok {
         return None;
     }
     if !cookie_ok {
-        return Some(unauthorized(true));
+        return Some(unauthorized(feat));
     }
     if !crate::settings_ui::settings_post_origin_allowed(headers, known_urls) {
-        return Some(forbidden(true));
+        return Some(forbidden(feat));
     }
     None
 }
@@ -237,19 +269,48 @@ mod tests {
 
     #[test]
     fn shell_is_clean_marks_current_and_hides_status_without_semantic() {
-        let h = page(Some("/settings"), true, "Settings", "", "<p>x</p>");
+        let h = page(Some("/settings"), Features::ALL, "Settings", "", "<p>x</p>");
         assert_clean(&h);
         assert!(h.contains(r#"<a href="/settings" aria-current="page">"#));
         assert!(h.contains(r#"<a href="/status">"#));
-        let h = page(Some("/settings"), false, "Settings", "", "");
-        assert!(!h.contains("/status"));
-        let h = page(None, true, "Error", "", "");
+        let no_sem = Features {
+            semantic: false,
+            settings: true,
+        };
+        let h = page(Some("/settings"), no_sem, "Settings", "", "");
+        assert!(!h.contains("/status") && h.contains("/settings"));
+        let h = page(None, Features::ALL, "Error", "", "");
         assert!(!h.contains("aria-current"));
     }
 
     #[test]
+    fn settings_link_hidden_when_settings_disabled() {
+        let off = Features {
+            semantic: true,
+            settings: false,
+        };
+        let h = page(Some("/status"), off, "Status", "", "");
+        assert!(!h.contains("/settings") && h.contains("/status"));
+        // The 401 page must not advertise /settings either, nor the nav row.
+        let r = unauthorized(off);
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let body = String::from_utf8_lossy(
+            &futures::executor::block_on(axum::body::to_bytes(r.into_body(), 1 << 20)).unwrap(),
+        )
+        .to_string();
+        assert!(!body.contains("/settings"), "{body}");
+        assert!(body.contains("Bearer"));
+        let on = futures::executor::block_on(axum::body::to_bytes(
+            unauthorized(Features::ALL).into_body(),
+            1 << 20,
+        ))
+        .unwrap();
+        assert!(String::from_utf8_lossy(&on).contains(r#"href="/settings""#));
+    }
+
+    #[test]
     fn title_is_escaped() {
-        assert!(!page(None, true, "<script>", "", "").contains("<script"));
+        assert!(!page(None, Features::ALL, "<script>", "", "").contains("<script"));
     }
 
     fn assert_secure(r: &Response) {
@@ -276,13 +337,13 @@ mod tests {
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert_eq!(r.headers()[header::LOCATION], "/status");
         assert_secure(&r);
-        let r = unauthorized(true);
+        let r = unauthorized(Features::ALL);
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert_secure(&r);
-        let r = forbidden(true);
+        let r = forbidden(Features::ALL);
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert_secure(&r);
-        assert_secure(&notice(StatusCode::GONE, false, "Gone", "<p>x</p>"));
+        assert_secure(&notice(StatusCode::GONE, Features::ALL, "Gone", "<p>x</p>"));
     }
 
     fn headers(origin: Option<&str>) -> HeaderMap {
@@ -299,7 +360,7 @@ mod tests {
         let urls = vec!["https://mcp.example.com".to_string()];
         // Cookie caller: cross-origin and missing Origin are refused (403, secure headers).
         for origin in [Some("https://evil.example.com"), None] {
-            let r = mutation_gate(false, true, &headers(origin), &urls).unwrap();
+            let r = mutation_gate(false, true, &headers(origin), &urls, Features::ALL).unwrap();
             assert_eq!(r.status(), StatusCode::FORBIDDEN);
             assert_secure(&r);
         }
@@ -308,20 +369,22 @@ mod tests {
             false,
             true,
             &headers(Some("https://mcp.example.com")),
-            &urls
+            &urls,
+            Features::ALL
         )
         .is_none());
         // Bearer caller: allowed with or without an Origin, even a foreign one.
-        assert!(mutation_gate(true, false, &headers(None), &urls).is_none());
+        assert!(mutation_gate(true, false, &headers(None), &urls, Features::ALL).is_none());
         assert!(mutation_gate(
             true,
             true,
             &headers(Some("https://evil.example.com")),
-            &urls
+            &urls,
+            Features::ALL
         )
         .is_none());
         // No credentials at all: 401 with secure headers.
-        let r = mutation_gate(false, false, &headers(None), &urls).unwrap();
+        let r = mutation_gate(false, false, &headers(None), &urls, Features::ALL).unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert_secure(&r);
     }

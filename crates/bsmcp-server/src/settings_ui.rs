@@ -24,7 +24,7 @@ use zeroize::Zeroize;
 
 use bsmcp_common::settings::{hash_token_id, CascadeMultipliers, GlobalSettings, ScopeDef};
 
-use crate::admin_ui::{esc, forbidden, notice, page, redirect, respond};
+use crate::admin_ui::{esc, forbidden, notice, page, redirect, respond, Features};
 use crate::sse::AppState;
 
 pub const SETTINGS_COOKIE_NAME: &str = "bsmcp_settings_session";
@@ -131,7 +131,7 @@ pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderM
     let globals = state.db.get_global_settings().await.unwrap_or_default();
     respond(
         StatusCode::OK,
-        render_settings_page(&globals, state.semantic.is_some()),
+        render_settings_page(&globals, Features::of(&state)),
     )
 }
 
@@ -174,7 +174,7 @@ pub async fn handle_settings_post(
     Form(form): Form<SettingsForm>,
 ) -> Response {
     if !settings_post_origin_allowed(&headers, &state.known_urls) {
-        return forbidden(state.semantic.is_some());
+        return forbidden(Features::of(&state));
     }
     let (token_id, token_secret) = match resolve_session(&headers, &state.settings_sessions).await {
         Some(creds) => creds,
@@ -220,7 +220,7 @@ pub async fn handle_settings_post(
                     Err(e) => {
                         return error_response(
                             format!("Failed to parse kb_scopes JSON: {e}"),
-                            state.semantic.is_some(),
+                            Features::of(&state),
                         );
                     }
                 }
@@ -234,7 +234,7 @@ pub async fn handle_settings_post(
         {
             return error_response(
                 format!("Failed to save global settings: {e}"),
-                state.semantic.is_some(),
+                Features::of(&state),
             );
         }
     }
@@ -248,20 +248,20 @@ pub async fn handle_settings_probe_get(
     State(state): State<AppState>,
     _headers: HeaderMap,
 ) -> Response {
-    probe_gone(state.semantic.is_some())
+    probe_gone(Features::of(&state))
 }
 
 pub async fn handle_settings_probe_post(
     State(state): State<AppState>,
     _headers: HeaderMap,
 ) -> Response {
-    probe_gone(state.semantic.is_some())
+    probe_gone(Features::of(&state))
 }
 
-fn probe_gone(semantic: bool) -> Response {
+fn probe_gone(feat: Features) -> Response {
     notice(
         StatusCode::GONE,
-        semantic,
+        feat,
         "Probe disabled",
         r#"<p>Use <a href="/settings">/settings</a> directly.</p>"#,
     )
@@ -277,20 +277,20 @@ fn parse_optional_u32(v: &Option<String>) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
-fn error_response(msg: String, semantic: bool) -> Response {
+fn error_response(msg: String, feat: Features) -> Response {
     let body = format!(
         r#"<h1>Settings not saved</h1><p class="bad">{}</p><p><a href="/settings">Back to settings</a></p>"#,
         esc(&msg)
     );
     respond(
         StatusCode::INTERNAL_SERVER_ERROR,
-        page(Some("/settings"), semantic, "Error", "", &body),
+        page(Some("/settings"), feat, "Error", "", &body),
     )
 }
 
 // --- HTML rendering ---
 
-fn render_settings_page(g: &GlobalSettings, semantic: bool) -> String {
+fn render_settings_page(g: &GlobalSettings, feat: Features) -> String {
     let d = CascadeMultipliers::default();
     let m = g.cascade_multipliers;
     let kb_scopes_json = if g.kb_scopes.is_empty() {
@@ -335,7 +335,7 @@ fn render_settings_page(g: &GlobalSettings, semantic: bool) -> String {
 </form>"#,
         kb_scopes_json = esc(&kb_scopes_json),
     );
-    page(Some("/settings"), semantic, "Settings", "", &body)
+    page(Some("/settings"), feat, "Settings", "", &body)
 }
 
 #[cfg(test)]
@@ -347,7 +347,7 @@ mod tests {
         let mut g = GlobalSettings::default();
         g.kb_scopes
             .insert("</textarea><script>x</script>".into(), ScopeDef::default());
-        let h = render_settings_page(&g, true);
+        let h = render_settings_page(&g, Features::ALL);
         crate::admin_ui::test_util::assert_clean(&h);
         assert!(h.contains(r#"href="/settings" aria-current="page""#));
         assert!(h.contains("&lt;script&gt;"));
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn settings_error_page_escapes_message() {
-        let r = error_response("<script>alert(1)</script>".into(), true);
+        let r = error_response("<script>alert(1)</script>".into(), Features::ALL);
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(r.headers().contains_key(header::CONTENT_SECURITY_POLICY));
     }
