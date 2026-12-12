@@ -31,6 +31,25 @@ pub fn hash_token_id(token_id: &str) -> String {
     format!("{hash:x}")
 }
 
+/// Per-admin TOTP state (issue #45), keyed by `hash_token_id`. `secret_b32`
+/// is plaintext here; the db layer encrypts it at rest. `last_used_step` is the
+/// newest accepted 30 s step (replay protection). Debug omits the secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdminTotp {
+    pub secret_b32: String,
+    pub confirmed: bool,
+    pub last_used_step: i64,
+    pub recovery_salt: String,
+}
+
+impl std::fmt::Debug for AdminTotp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminTotp")
+            .field("confirmed", &self.confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Named scope cut, addressable by name from `semantic_search`'s `scopes`
 /// array. Same explicit-ID shape as the inline scope filter; the resolver
 /// just unions matching entries from `GlobalSettings::kb_scopes` into the

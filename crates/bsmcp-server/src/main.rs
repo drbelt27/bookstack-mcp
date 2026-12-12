@@ -1,3 +1,4 @@
+mod admin_2fa;
 mod admin_ui;
 mod auth_guard;
 mod doctor;
@@ -173,6 +174,12 @@ async fn main() {
         }
     };
 
+    // `bsmcp-server admin-2fa reset <hash-prefix>`: offline lost-authenticator
+    // recovery on the host (issue #45). Not reachable over HTTP.
+    if args.len() >= 2 && args[1] == "admin-2fa" {
+        std::process::exit(admin_2fa::run_cli(&args[2..], db).await);
+    }
+
     // Build known_urls from BSMCP_PUBLIC_DOMAIN and BSMCP_INTERNAL_DOMAIN
     let known_urls = {
         let mut urls: Vec<String> = Vec::new();
@@ -293,6 +300,11 @@ async fn main() {
         eprintln!("FATAL: {e}");
         std::process::exit(1);
     }));
+    state.admin_2fa = admin_2fa::Mode::from_env().unwrap_or_else(|e| {
+        tracing::error!(error = %e, "admin_2fa_config_invalid");
+        eprintln!("FATAL: {e}");
+        std::process::exit(1);
+    });
     state.spawn_cleanup();
     state.spawn_backup();
     settings_ui::spawn_settings_cleanup(state.settings_sessions.clone());
@@ -620,6 +632,18 @@ fn settings_routes(state: &sse::AppState) -> Router<sse::AppState> {
             get(settings_ui::handle_settings_probe_get)
                 .post(settings_ui::handle_settings_probe_post),
         )
+        // Admin TOTP second factor (issue #45), behind the same IP gate.
+        .route("/settings/2fa", get(admin_2fa::handle_status))
+        .route(
+            "/settings/2fa/start",
+            axum::routing::post(admin_2fa::handle_start),
+        )
+        .route("/2fa/verify", axum::routing::post(admin_2fa::handle_verify))
+        .route(
+            "/2fa/enrol",
+            axum::routing::post(admin_2fa::handle_enrol_confirm),
+        )
+        .route("/2fa/qr", get(admin_2fa::handle_qr))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             settings_ip_gate,
@@ -989,7 +1013,8 @@ mod gate_tests {
         );
         state.net = Arc::new(net);
         let sid =
-            settings_ui::issue_settings_session(&state.settings_sessions, "id", "secret").await;
+            settings_ui::issue_settings_session(&state.settings_sessions, "id", "secret", false)
+                .await;
         let app = settings_routes(&state)
             .merge(status_routes(&state))
             .with_state(state);

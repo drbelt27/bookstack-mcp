@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use bsmcp_common::config::{access_token_ttl, refresh_token_ttl};
 use bsmcp_common::db::{DbBackend, IndexDb, SemanticDb};
 use bsmcp_common::index::*;
-use bsmcp_common::settings::GlobalSettings;
+use bsmcp_common::settings::{AdminTotp, GlobalSettings};
 use bsmcp_common::types::*;
 
 const BASE64: base64::engine::general_purpose::GeneralPurpose =
@@ -139,6 +139,36 @@ impl PostgresDb {
 
         sqlx::query("INSERT INTO global_settings (id, updated_at) VALUES (1, 0) ON CONFLICT (id) DO NOTHING")
             .execute(&pool).await.ok();
+
+        // Issue #45 — admin TOTP. secret_enc is AES-GCM (same key as the token
+        // tables); recovery codes are salted SHA-256 hashes, one row each so
+        // consuming one is a single atomic DELETE.
+        for (sql, what) in [
+            (
+                "CREATE TABLE IF NOT EXISTS admin_totp (
+                    token_hash TEXT PRIMARY KEY,
+                    secret_enc TEXT NOT NULL,
+                    confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+                    last_used_step BIGINT NOT NULL DEFAULT 0,
+                    recovery_salt TEXT NOT NULL DEFAULT '',
+                    updated_at BIGINT NOT NULL DEFAULT 0
+                )",
+                "admin_totp",
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS admin_totp_recovery (
+                    token_hash TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    PRIMARY KEY (token_hash, code_hash)
+                )",
+                "admin_totp_recovery",
+            ),
+        ] {
+            sqlx::query(sql)
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("Failed to create {what} table: {e}"))?;
+        }
 
         // v1.0.0 — DB-as-index schema. Mirror of every BookStack content item
         // we care about. Phase 3 ships the schema only; the reconciliation
@@ -458,6 +488,149 @@ impl DbBackend for PostgresDb {
             .await
             .map_err(|e| format!("delete_refresh_token failed: {e}"))?;
         Ok(())
+    }
+
+    async fn get_admin_totp(&self, token_hash: &str) -> Result<Option<AdminTotp>, String> {
+        let row = sqlx::query(
+            "SELECT secret_enc, confirmed, last_used_step, recovery_salt
+             FROM admin_totp WHERE token_hash = $1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("get_admin_totp: {e}"))?;
+        row.map(|r| {
+            let enc: String = r.get("secret_enc");
+            let secret_b32 = self
+                .decrypt(&enc)
+                .ok_or_else(|| "get_admin_totp: stored secret cannot be decrypted".to_string())?;
+            Ok(AdminTotp {
+                secret_b32,
+                confirmed: r.get("confirmed"),
+                last_used_step: r.get("last_used_step"),
+                recovery_salt: r.get("recovery_salt"),
+            })
+        })
+        .transpose()
+    }
+
+    async fn begin_admin_totp(&self, token_hash: &str, secret_b32: &str) -> Result<bool, String> {
+        let n = sqlx::query(
+            "INSERT INTO admin_totp (token_hash, secret_enc, updated_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (token_hash) DO UPDATE
+               SET secret_enc = EXCLUDED.secret_enc,
+                   last_used_step = 0,
+                   updated_at = EXCLUDED.updated_at
+               WHERE admin_totp.confirmed = FALSE",
+        )
+        .bind(token_hash)
+        .bind(self.encrypt(secret_b32))
+        .bind(Self::now_secs())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("begin_admin_totp: {e}"))?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn confirm_admin_totp(
+        &self,
+        token_hash: &str,
+        step: i64,
+        recovery_salt: &str,
+        recovery_hashes: &[String],
+    ) -> Result<bool, String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+        let n = sqlx::query(
+            "UPDATE admin_totp SET confirmed = TRUE, last_used_step = $2,
+                recovery_salt = $3, updated_at = $4
+             WHERE token_hash = $1 AND confirmed = FALSE",
+        )
+        .bind(token_hash)
+        .bind(step)
+        .bind(recovery_salt)
+        .bind(Self::now_secs())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("confirm_admin_totp: {e}"))?
+        .rows_affected();
+        if n == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM admin_totp_recovery WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+        for c in recovery_hashes {
+            sqlx::query(
+                "INSERT INTO admin_totp_recovery (token_hash, code_hash) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(token_hash)
+            .bind(c)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+        Ok(true)
+    }
+
+    async fn advance_admin_totp_step(&self, token_hash: &str, step: i64) -> Result<bool, String> {
+        let n = sqlx::query(
+            "UPDATE admin_totp SET last_used_step = $2
+             WHERE token_hash = $1 AND confirmed = TRUE AND last_used_step < $2",
+        )
+        .bind(token_hash)
+        .bind(step)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("advance_admin_totp_step: {e}"))?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn consume_admin_recovery_code(
+        &self,
+        token_hash: &str,
+        code_hash: &str,
+    ) -> Result<bool, String> {
+        let n =
+            sqlx::query("DELETE FROM admin_totp_recovery WHERE token_hash = $1 AND code_hash = $2")
+                .bind(token_hash)
+                .bind(code_hash)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("consume_admin_recovery_code: {e}"))?
+                .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn reset_admin_totp(&self, hash_prefix: &str) -> Result<usize, String> {
+        if hash_prefix.len() < 8 || !hash_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("reset_admin_totp: prefix must be at least 8 hex characters".into());
+        }
+        let like = format!("{}%", hash_prefix.to_ascii_lowercase());
+        sqlx::query("DELETE FROM admin_totp_recovery WHERE token_hash LIKE $1")
+            .bind(&like)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("reset_admin_totp: {e}"))?;
+        let n = sqlx::query("DELETE FROM admin_totp WHERE token_hash LIKE $1")
+            .bind(&like)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("reset_admin_totp: {e}"))?
+            .rows_affected();
+        Ok(n as usize)
     }
 
     async fn backup(&self, _path: &Path) -> Result<(), String> {

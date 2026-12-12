@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use bsmcp_common::config::{access_token_ttl, refresh_token_ttl};
 use bsmcp_common::db::{DbBackend, IndexDb, SemanticDb};
 use bsmcp_common::index::*;
-use bsmcp_common::settings::GlobalSettings;
+use bsmcp_common::settings::{AdminTotp, GlobalSettings};
 use bsmcp_common::types::*;
 use bsmcp_common::vector;
 
@@ -62,6 +62,22 @@ impl SqliteDb {
                     unconditionally; scope is per-call only. */
              );
              INSERT OR IGNORE INTO global_settings (id, updated_at) VALUES (1, 0);
+             /* Issue #45 — admin TOTP. secret_enc is AES-GCM (same key as the
+                token tables); recovery codes are salted SHA-256 hashes, one
+                row each so consuming one is a single atomic DELETE. */
+             CREATE TABLE IF NOT EXISTS admin_totp (
+                 token_hash TEXT PRIMARY KEY,
+                 secret_enc TEXT NOT NULL,
+                 confirmed INTEGER NOT NULL DEFAULT 0,
+                 last_used_step INTEGER NOT NULL DEFAULT 0,
+                 recovery_salt TEXT NOT NULL DEFAULT '',
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS admin_totp_recovery (
+                 token_hash TEXT NOT NULL,
+                 code_hash TEXT NOT NULL,
+                 PRIMARY KEY (token_hash, code_hash)
+             );
              DROP TABLE IF EXISTS registrations;
              /* v1.0.0 — DB-as-index. Mirror of every BookStack content item we
                 care about. Phase 3 ships the schema only; the reconciliation
@@ -268,6 +284,17 @@ impl SqliteDb {
         let mut combined = nonce.to_vec();
         combined.extend_from_slice(&ciphertext);
         BASE64.encode(&combined)
+    }
+
+    fn decrypt(&self, stored: &str) -> Option<String> {
+        let combined = BASE64.decode(stored).ok()?;
+        if combined.len() < 12 {
+            return None;
+        }
+        let (nonce_bytes, ciphertext) = combined.split_at(12);
+        let nonce = aes_gcm::Nonce::from_slice(nonce_bytes);
+        let cipher = Aes256Gcm::new((&*self.encryption_key).into());
+        String::from_utf8(cipher.decrypt(nonce, ciphertext).ok()?).ok()
     }
 
     fn now_secs() -> i64 {
@@ -592,6 +619,181 @@ impl DbBackend for SqliteDb {
             )
             .map_err(|e| format!("save_global_settings: {e}"))?;
             Ok(())
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn get_admin_totp(&self, token_hash: &str) -> Result<Option<AdminTotp>, String> {
+        let conn = self.conn.clone();
+        let h = token_hash.to_string();
+        let row = tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.query_row(
+                "SELECT secret_enc, confirmed, last_used_step, recovery_salt
+                 FROM admin_totp WHERE token_hash = ?1",
+                params![h],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(format!("get_admin_totp: {e}")),
+            })
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))??;
+        row.map(|(enc, confirmed, last_used_step, recovery_salt)| {
+            let secret_b32 = self
+                .decrypt(&enc)
+                .ok_or_else(|| "get_admin_totp: stored secret cannot be decrypted".to_string())?;
+            Ok(AdminTotp {
+                secret_b32,
+                confirmed,
+                last_used_step,
+                recovery_salt,
+            })
+        })
+        .transpose()
+    }
+
+    async fn begin_admin_totp(&self, token_hash: &str, secret_b32: &str) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        let h = token_hash.to_string();
+        let enc = self.encrypt(secret_b32);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "INSERT INTO admin_totp (token_hash, secret_enc, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(token_hash) DO UPDATE
+                       SET secret_enc = excluded.secret_enc,
+                           last_used_step = 0,
+                           updated_at = excluded.updated_at
+                       WHERE admin_totp.confirmed = 0",
+                    params![h, enc, SqliteDb::now_secs()],
+                )
+                .map_err(|e| format!("begin_admin_totp: {e}"))?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn confirm_admin_totp(
+        &self,
+        token_hash: &str,
+        step: i64,
+        recovery_salt: &str,
+        recovery_hashes: &[String],
+    ) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        let (h, salt, hashes) = (
+            token_hash.to_string(),
+            recovery_salt.to_string(),
+            recovery_hashes.to_vec(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+            let n = tx
+                .execute(
+                    "UPDATE admin_totp SET confirmed = 1, last_used_step = ?2,
+                        recovery_salt = ?3, updated_at = ?4
+                     WHERE token_hash = ?1 AND confirmed = 0",
+                    params![h, step, salt, SqliteDb::now_secs()],
+                )
+                .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+            if n == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM admin_totp_recovery WHERE token_hash = ?1",
+                params![h],
+            )
+            .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+            for c in &hashes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO admin_totp_recovery (token_hash, code_hash) VALUES (?1, ?2)",
+                    params![h, c],
+                )
+                .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("confirm_admin_totp: {e}"))?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn advance_admin_totp_step(&self, token_hash: &str, step: i64) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        let h = token_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE admin_totp SET last_used_step = ?2
+                     WHERE token_hash = ?1 AND confirmed = 1 AND last_used_step < ?2",
+                    params![h, step],
+                )
+                .map_err(|e| format!("advance_admin_totp_step: {e}"))?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn consume_admin_recovery_code(
+        &self,
+        token_hash: &str,
+        code_hash: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        let (h, c) = (token_hash.to_string(), code_hash.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "DELETE FROM admin_totp_recovery WHERE token_hash = ?1 AND code_hash = ?2",
+                    params![h, c],
+                )
+                .map_err(|e| format!("consume_admin_recovery_code: {e}"))?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn reset_admin_totp(&self, hash_prefix: &str) -> Result<usize, String> {
+        if hash_prefix.len() < 8 || !hash_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("reset_admin_totp: prefix must be at least 8 hex characters".into());
+        }
+        let conn = self.conn.clone();
+        let like = format!("{}%", hash_prefix.to_ascii_lowercase());
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM admin_totp_recovery WHERE token_hash LIKE ?1",
+                params![like],
+            )
+            .map_err(|e| format!("reset_admin_totp: {e}"))?;
+            conn.execute(
+                "DELETE FROM admin_totp WHERE token_hash LIKE ?1",
+                params![like],
+            )
+            .map_err(|e| format!("reset_admin_totp: {e}"))
         })
         .await
         .map_err(|e| format!("Task failed: {e}"))?

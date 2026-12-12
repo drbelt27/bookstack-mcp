@@ -21,6 +21,12 @@ tower-http = { version = "0.6", features = ["cors"] }
 subtle = "2"
 zeroize = "1"
 sha2 = "0.10"
+# TOTP (RFC 6238) is HMAC-SHA1 over a counter: ~10 lines on crates already in
+# the lockfile, so no TOTP crate (issue #45). qrcode renders the enrolment SVG.
+hmac = "0.12"
+sha1 = "0.10"
+getrandom = "0.2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 base64 = "0.22"
 urlencoding = "2"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }

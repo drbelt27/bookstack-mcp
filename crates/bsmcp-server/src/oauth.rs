@@ -465,10 +465,17 @@ pub async fn handle_authorize_submit(
     // Browser settings flow: skip the OAuth code dance entirely. Issue a settings
     // session, set the cookie, and redirect to the return path.
     if is_settings_flow {
+        // Second factor (issue #45): no session until it passes.
+        if let Some(step) =
+            crate::admin_2fa::login_gate(&state, ip, &form.token_id, &form.token_secret).await
+        {
+            return step;
+        }
         let session_id = crate::settings_ui::issue_settings_session(
             &state.settings_sessions,
             &form.token_id,
             &form.token_secret,
+            false,
         )
         .await;
         let cookie = crate::settings_ui::build_session_cookie(&session_id);
