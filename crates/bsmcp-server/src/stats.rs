@@ -176,7 +176,14 @@ pub fn render_body(d: &Data) -> String {
             kv("Provider", &esc(&e.provider)),
             kv("Model", &esc(&e.model)),
             kv("Dimensions", &e.dims.to_string()),
-            kv("Batch size in effect", &e.batch_size.to_string()),
+            kv(
+                "Batch size in effect",
+                &if e.batch_size > 0 {
+                    e.batch_size.to_string()
+                } else {
+                    "-".into()
+                },
+            ),
             kv("State", &esc(&e.state)),
         ]
         .concat(),
@@ -195,11 +202,11 @@ pub fn render_body(d: &Data) -> String {
     let g = &d.security;
     format!(
         r#"<h1>Statistics</h1>
-<p class="lede">Operational numbers only. Search counters cover the last 24 hours, are kept in memory and reset on restart; no query text is stored.</p>
+<p class="lede">Operational numbers only. Search counters cover the last 24 hours, count successful calls only (errors are not recorded), are kept in memory and reset on restart; no query text is stored.</p>
 <h2>Index</h2>
 <table class="kv"><tbody>
 {}{}{}{}{}{}</tbody></table>
-<h2>Search (last 24 h)</h2>
+<h2>Search (last 24 h, successful calls only)</h2>
 <table class="kv"><tbody>
 {}{}{}{}{}{}{}</tbody></table>
 <h2>Embedder</h2>
@@ -392,6 +399,10 @@ mod tests {
         assert!(h.contains(r#"href="/stats" aria-current="page""#));
         assert!(h.contains("&lt;script&gt;") && h.contains("&lt;img src=x"));
         assert!(h.contains("Batch size in effect"));
+        // The worker has not reported a batch size (0 or absent): show "-", not 0.
+        let mut d = data();
+        d.embedder.as_mut().unwrap().batch_size = 0;
+        assert!(render_body(&d).contains(r#"Batch size in effect</th><td class="num">-</td>"#));
         let mut d = data();
         d.embedder = None;
         assert!(render_body(&d).contains("unreachable"));
