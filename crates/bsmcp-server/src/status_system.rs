@@ -31,7 +31,7 @@ pub(crate) fn now() -> i64 {
 }
 
 /// "5 min ago" for a unix timestamp; the raw (escaped) value if it is not one.
-fn ago(raw: &str) -> String {
+pub(crate) fn ago(raw: &str) -> String {
     let Ok(ts) = raw.trim().parse::<i64>() else {
         return esc(raw);
     };

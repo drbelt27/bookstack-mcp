@@ -50,6 +50,8 @@ crates/
     src/admin.css        The one admin stylesheet (tokens on :root, light/dark)
     src/update_check.rs  Cached GitHub latest-release check (6 h, BSMCP_UPDATE_CHECK=false
                          disables) -> notice banner in the admin shell
+    src/stats.rs         Admin /stats page + in-memory 24h hourly search counters
+                         (numbers only, reset on restart)
     src/status_ui.rs     /status body (summary + job tables)
     src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
     src/admin_2fa.rs     TOTP second factor for the /settings login (BSMCP_ADMIN_2FA):
