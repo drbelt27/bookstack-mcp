@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 /// Chunk format version. Increment when chunking logic changes to trigger re-indexing.
 /// v5: added shelf to context prefix (Shelf > Book > Chapter > Page)
-pub const CHUNK_VERSION: u32 = 5;
+pub const CHUNK_VERSION: u32 = 6;
 
 const MAX_CHUNK_LEN: usize = 1200;
 const OVERLAP_LEN: usize = 150;
@@ -228,10 +228,38 @@ fn normalize_whitespace(s: &str) -> String {
     result
 }
 
+/// Cut a paragraph longer than `max_len` into pieces of at most `max_len` bytes,
+/// preferring the last whitespace in range and never splitting a UTF-8 char.
+/// Without this a paragraph with no blank lines (code block, table, pasted
+/// text) stays one huge chunk: the embedder truncates it and providers can 413.
+// shortcut: no overlap between pieces of one split paragraph, add if recall suffers.
+fn split_long(p: &str, max_len: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = p;
+    while rest.len() > max_len {
+        let mut cut = max_len;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(ws) = rest[..cut].rfind(char::is_whitespace).filter(|&i| i > 0) {
+            cut = ws;
+        }
+        out.push(&rest[..cut]);
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
 /// Split text at paragraph boundaries with overlap between consecutive parts.
 /// Each part after the first includes up to `overlap` chars from the end of the previous part.
 fn split_with_overlap(text: &str, max_len: usize, overlap: usize) -> Vec<String> {
-    let paragraphs: Vec<&str> = text.split("\n\n").collect();
+    let paragraphs: Vec<&str> = text
+        .split("\n\n")
+        .flat_map(|p| split_long(p, max_len))
+        .collect();
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut para_indices: Vec<usize> = Vec::new(); // track which paragraphs are in current
@@ -351,6 +379,26 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0], "/books/tech/page/docker-setup");
         assert_eq!(links[1], "/link/42");
+    }
+
+    #[test]
+    fn huge_paragraph_is_split_within_limit() {
+        let html = format!("<h1>T</h1><p>{}</p>", "parola ".repeat(8000));
+        let chunks = chunk_html(&html);
+        assert!(chunks.len() > 10);
+        // heading prefix + one overlap-free piece stays well under 2x the limit
+        assert!(chunks.iter().all(|c| c.content.len() <= MAX_CHUNK_LEN + 50));
+    }
+
+    #[test]
+    fn split_long_handles_no_whitespace_and_multibyte() {
+        // no whitespace: hard cut; 'è' is 2 bytes so a naive byte cut would panic
+        let p = "è".repeat(1000);
+        let parts = split_long(&p, 101);
+        assert!(parts.iter().all(|x| x.len() <= 101));
+        assert_eq!(parts.concat(), p);
+        assert_eq!(split_long("", 10), vec![""]);
+        assert_eq!(split_long("short", 10), vec!["short"]);
     }
 
     #[test]
