@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use bsmcp_common::db::IndexDb;
 use bsmcp_common::settings::hash_token_id;
 
@@ -253,7 +253,7 @@ pub async fn handle_checks(State(state): State<AppState>, headers: HeaderMap) ->
             .is_none()
         || !is_admin(&state, &headers).await
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return crate::admin_ui::forbidden(true);
     }
     let Ok(_guard) = RUNNING.try_lock() else {
         return checks_page("<p>Diagnostics already running, try again shortly.</p>".into());

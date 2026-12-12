@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::Response;
 use axum::Form;
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -24,7 +24,7 @@ use zeroize::Zeroize;
 
 use bsmcp_common::settings::{hash_token_id, CascadeMultipliers, GlobalSettings, ScopeDef};
 
-use crate::admin_ui::{esc, page, respond};
+use crate::admin_ui::{esc, forbidden, notice, page, redirect, respond};
 use crate::sse::AppState;
 
 pub const SETTINGS_COOKIE_NAME: &str = "bsmcp_settings_session";
@@ -119,12 +119,14 @@ pub async fn has_valid_session(headers: &HeaderMap, store: &SettingsSessionStore
 
 // --- Handlers ---
 
+const AUTHORIZE_REDIRECT: &str = "/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings";
+
 pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if resolve_session(&headers, &state.settings_sessions)
         .await
         .is_none()
     {
-        return Redirect::to("/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings").into_response();
+        return redirect(AUTHORIZE_REDIRECT);
     }
     let globals = state.db.get_global_settings().await.unwrap_or_default();
     respond(
@@ -172,11 +174,11 @@ pub async fn handle_settings_post(
     Form(form): Form<SettingsForm>,
 ) -> Response {
     if !settings_post_origin_allowed(&headers, &state.known_urls) {
-        return StatusCode::FORBIDDEN.into_response();
+        return forbidden(state.semantic.is_some());
     }
     let (token_id, token_secret) = match resolve_session(&headers, &state.settings_sessions).await {
         Some(creds) => creds,
-        None => return Redirect::to("/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings").into_response(),
+        None => return redirect(AUTHORIZE_REDIRECT),
     };
 
     let token_id_hash = hash_token_id(&token_id);
@@ -237,27 +239,32 @@ pub async fn handle_settings_post(
         }
     }
 
-    Redirect::to("/settings").into_response()
+    redirect("/settings")
 }
 
 /// Probe handler retired in v0.8.0 — kept as a 410 stub so old links don't
 /// 404 silently.
 pub async fn handle_settings_probe_get(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     _headers: HeaderMap,
 ) -> Response {
-    (
-        StatusCode::GONE,
-        Html("<p>Probe disabled. Use <a href=\"/settings\">/settings</a> directly.</p>"),
-    )
-        .into_response()
+    probe_gone(state.semantic.is_some())
 }
 
 pub async fn handle_settings_probe_post(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     _headers: HeaderMap,
 ) -> Response {
-    (StatusCode::GONE, "probe disabled").into_response()
+    probe_gone(state.semantic.is_some())
+}
+
+fn probe_gone(semantic: bool) -> Response {
+    notice(
+        StatusCode::GONE,
+        semantic,
+        "Probe disabled",
+        r#"<p>Use <a href="/settings">/settings</a> directly.</p>"#,
+    )
 }
 
 // --- Form parsing helpers ---

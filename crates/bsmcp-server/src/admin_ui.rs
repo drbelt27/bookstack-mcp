@@ -16,7 +16,7 @@ const NAV: &[(&str, &str, bool)] = &[
 
 const CSS: &str = include_str!("admin.css");
 
-const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -70,20 +70,73 @@ pub fn page(current: Option<&str>, semantic: bool, title: &str, head: &str, body
     )
 }
 
+/// Headers every authenticated admin response carries (pages, errors, redirects).
+const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
+    (header::CONTENT_SECURITY_POLICY, CSP),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::REFERRER_POLICY, "no-referrer"),
+    (header::CACHE_CONTROL, "no-store"),
+    (header::X_FRAME_OPTIONS, "DENY"),
+];
+
 /// HTML response with the admin security headers.
 pub fn respond(status: StatusCode, html: String) -> Response {
+    (status, SECURITY_HEADERS, Html(html)).into_response()
+}
+
+/// Redirect (303) with the admin security headers, notably `no-store`.
+pub fn redirect(to: &str) -> Response {
     (
-        status,
-        [
-            (header::CONTENT_SECURITY_POLICY, CSP),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_FRAME_OPTIONS, "DENY"),
-        ],
-        Html(html),
+        StatusCode::SEE_OTHER,
+        SECURITY_HEADERS,
+        [(header::LOCATION, to)],
     )
         .into_response()
+}
+
+/// Error/notice page inside the shell. `msg` is trusted HTML (escape dynamic parts).
+pub fn notice(status: StatusCode, semantic: bool, title: &str, msg: &str) -> Response {
+    let body = format!("<h1>{}</h1>{msg}", esc(title));
+    respond(status, page(None, semantic, title, "", &body))
+}
+
+pub fn unauthorized(semantic: bool) -> Response {
+    notice(
+        StatusCode::UNAUTHORIZED,
+        semantic,
+        "Unauthorized",
+        r#"<p>Authentication is required. Sign in via <a href="/settings">/settings</a> or send a Bearer token.</p>"#,
+    )
+}
+
+pub fn forbidden(semantic: bool) -> Response {
+    notice(
+        StatusCode::FORBIDDEN,
+        semantic,
+        "Forbidden",
+        "<p>This request was refused (cross-origin, or not an admin).</p>",
+    )
+}
+
+/// Auth + CSRF gate for state-changing job actions. A Bearer caller is
+/// exempt from the Origin check (browsers never attach one cross-site); a
+/// cookie-only caller must pass the same Origin check as `POST /settings`.
+pub fn mutation_gate(
+    bearer_ok: bool,
+    cookie_ok: bool,
+    headers: &axum::http::HeaderMap,
+    known_urls: &[String],
+) -> Option<Response> {
+    if bearer_ok {
+        return None;
+    }
+    if !cookie_ok {
+        return Some(unauthorized(true));
+    }
+    if !crate::settings_ui::settings_post_origin_allowed(headers, known_urls) {
+        return Some(forbidden(true));
+    }
+    None
 }
 
 /// `GET /assets/admin.css`. Public and versioned by `?v=`, so cache it.
@@ -101,11 +154,39 @@ pub async fn handle_css() -> Response {
 
 #[cfg(test)]
 pub(crate) mod test_util {
+    /// Attribute names in a tag: a name preceded by whitespace, `/` or a quote
+    /// and followed (after optional whitespace) by `=`.
+    fn attr_names(tag: &str) -> Vec<String> {
+        let b = tag.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < b.len() {
+            let boundary = matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'"' | b'\'');
+            if boundary && b[i].is_ascii_alphabetic() {
+                let mut j = i;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'_')
+                {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < b.len() && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if b.get(k) == Some(&b'=') {
+                    out.push(tag[i..j].to_string());
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// The hard rules for every admin page: no script, no inline style, no handlers.
     pub fn assert_clean(html: &str) {
         let l = html.to_ascii_lowercase();
         assert!(!l.contains("<script"), "inline script");
-        assert!(!l.contains("style="), "inline style attribute");
         assert!(!l.contains("<style"), "style element");
         // Only inside real tags: escaped text may legitimately mention "onerror=".
         for tag in l
@@ -113,14 +194,37 @@ pub(crate) mod test_util {
             .skip(1)
             .map(|t| t.split('>').next().unwrap_or(""))
         {
-            for (i, _) in tag.match_indices(" on") {
-                let rest = &tag.as_bytes()[i + 3..];
-                let n = rest.iter().take_while(|c| c.is_ascii_lowercase()).count();
-                assert!(
-                    !(n > 0 && rest.get(n) == Some(&b'=')),
-                    "event handler in <{tag}>"
-                );
+            for name in attr_names(tag) {
+                assert!(name != "style", "inline style attribute in <{tag}>");
+                assert!(!name.starts_with("on"), "event handler in <{tag}>");
             }
+        }
+    }
+
+    #[test]
+    fn assert_clean_rejects_bad_markup_and_accepts_escaped_text() {
+        let fails = |s: &str| std::panic::catch_unwind(|| assert_clean(s)).is_err();
+        for bad in [
+            "<script>x</script>",
+            "<SCRIPT src=x>",
+            "<style>a{}</style>",
+            "<p style=\"color:red\">",
+            "<p style =\"color:red\">",
+            "<p STYLE='x'>",
+            "<img src=x onerror=alert(1)>",
+            "<img/onerror=alert(1)>",
+            "<img\tonerror=alert(1)>",
+            "<img\nonerror = alert(1)>",
+            "<a href=\"/\"onclick=x>",
+        ] {
+            assert!(fails(bad), "should reject: {bad:?}");
+        }
+        for ok in [
+            "<p>&lt;img onerror=alert(1)&gt; style=x</p>",
+            "<a href=\"/status\" aria-current=\"page\">Status</a>",
+            "<textarea placeholder='{\"a\": {\"b\": [1]}}'></textarea>",
+        ] {
+            assert!(!fails(ok), "should accept: {ok:?}");
         }
     }
 }
@@ -129,6 +233,7 @@ pub(crate) mod test_util {
 mod tests {
     use super::test_util::assert_clean;
     use super::*;
+    use axum::http::HeaderMap;
 
     #[test]
     fn shell_is_clean_marks_current_and_hides_status_without_semantic() {
@@ -147,25 +252,97 @@ mod tests {
         assert!(!page(None, true, "<script>", "", "").contains("<script"));
     }
 
-    #[test]
-    fn responses_carry_strict_headers() {
-        let r = respond(StatusCode::OK, "x".into());
+    fn assert_secure(r: &Response) {
         let h = r.headers();
         let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(!csp.contains("unsafe-inline"));
+        assert!(!csp.contains("img-src"));
         assert!(csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("style-src 'self'") && csp.contains("form-action 'self'"));
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+    }
+
+    #[test]
+    fn responses_carry_strict_headers() {
+        assert_secure(&respond(StatusCode::OK, "x".into()));
+    }
+
+    #[test]
+    fn redirect_notice_401_and_403_carry_strict_headers() {
+        let r = redirect("/status");
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/status");
+        assert_secure(&r);
+        let r = unauthorized(true);
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_secure(&r);
+        let r = forbidden(true);
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_secure(&r);
+        assert_secure(&notice(StatusCode::GONE, false, "Gone", "<p>x</p>"));
+    }
+
+    fn headers(origin: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "mcp.example.com".parse().unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, o.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn mutation_gate_enforces_origin_for_cookie_callers_only() {
+        let urls = vec!["https://mcp.example.com".to_string()];
+        // Cookie caller: cross-origin and missing Origin are refused (403, secure headers).
+        for origin in [Some("https://evil.example.com"), None] {
+            let r = mutation_gate(false, true, &headers(origin), &urls).unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            assert_secure(&r);
+        }
+        // Cookie caller, same origin: allowed.
+        assert!(mutation_gate(
+            false,
+            true,
+            &headers(Some("https://mcp.example.com")),
+            &urls
+        )
+        .is_none());
+        // Bearer caller: allowed with or without an Origin, even a foreign one.
+        assert!(mutation_gate(true, false, &headers(None), &urls).is_none());
+        assert!(mutation_gate(
+            true,
+            true,
+            &headers(Some("https://evil.example.com")),
+            &urls
+        )
+        .is_none());
+        // No credentials at all: 401 with secure headers.
+        let r = mutation_gate(false, false, &headers(None), &urls).unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_secure(&r);
     }
 
     #[tokio::test]
-    async fn stylesheet_is_css_and_cacheable() {
-        let r = handle_css().await;
-        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/css; charset=utf-8");
-        assert!(r.headers()[header::CACHE_CONTROL]
+    async fn stylesheet_route_serves_css_over_http() {
+        let app = axum::Router::new().route("/assets/admin.css", axum::routing::get(handle_css));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let r = reqwest::get(format!("http://{addr}/assets/admin.css?v=1"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-type"], "text/css; charset=utf-8");
+        assert!(r.headers()["cache-control"]
             .to_str()
             .unwrap()
             .contains("max-age"));
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        let body = r.text().await.unwrap();
+        assert!(body.contains(":root") && !body.contains("@import") && !body.contains("url("));
     }
 }

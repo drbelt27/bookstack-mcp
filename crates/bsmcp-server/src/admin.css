@@ -82,7 +82,8 @@ tbody th { font-weight: 400; }
 .num { text-align: right; padding-right: 0; }
 td.num, th.num { padding-left: 0.75rem; white-space: nowrap; }
 .kv th { width: 16rem; color: var(--ink-2); }
-.dim { opacity: 0.6; }
+/* Closed rows recede by colour, not opacity (opacity broke AA: ink-2 on paper is 6.61:1 light, 7.61:1 dark). */
+.dim td, .dim .err { color: var(--ink-2); }
 
 /* Status text. Meaning is in the word; colour only reinforces it. */
 .st { font-weight: 600; font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }

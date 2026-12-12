@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
-use axum::response::{IntoResponse, Json, Redirect};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
+use axum::response::{IntoResponse, Json};
 use axum::{routing::get, Router};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -538,22 +538,27 @@ async fn handle_cancel_embed_job(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if !bearer_ok && !cookie_ok {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if let Some(r) = admin_ui::mutation_gate(bearer_ok, cookie_ok, &headers, &state.known_urls) {
+        return r;
     }
     let semantic = match &state.semantic {
         Some(s) => s,
-        None => return StatusCode::NOT_FOUND.into_response(),
+        None => return admin_ui::notice(StatusCode::NOT_FOUND, false, "Not found", ""),
     };
     if let Err(e) = semantic.cancel_embed_job(id).await {
         tracing::error!(job_id = id, error = %e, "cancel_embed_job_failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("cancel failed: {e}"),
-        )
-            .into_response();
+        return cancel_failed(&e.to_string());
     }
-    Redirect::to("/status").into_response()
+    admin_ui::redirect("/status")
+}
+
+fn cancel_failed(e: &str) -> axum::response::Response {
+    admin_ui::notice(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        true,
+        "Cancel failed",
+        &format!(r#"<p class="bad">{}</p>"#, admin_ui::esc(e)),
+    )
 }
 
 async fn handle_cancel_index_job(
@@ -570,19 +575,14 @@ async fn handle_cancel_index_job(
     .await
     .is_ok();
     let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if !bearer_ok && !cookie_ok {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    if let Some(r) = admin_ui::mutation_gate(bearer_ok, cookie_ok, &headers, &state.known_urls) {
+        return r;
     }
     if let Err(e) = state.index_db.cancel_index_job(id).await {
         tracing::error!(job_id = id, error = %e, "cancel_index_job_failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("cancel failed: {e}"),
-        )
-            .into_response();
+        return cancel_failed(&e.to_string());
     }
-    let _ = header::CONTENT_TYPE;
-    Redirect::to("/status").into_response()
+    admin_ui::redirect("/status")
 }
 
 async fn handle_status(
