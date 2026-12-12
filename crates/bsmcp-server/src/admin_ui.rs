@@ -86,12 +86,13 @@ pub fn page(current: Option<&str>, feat: Features, title: &str, head: &str, body
 <ul>{nav}</ul>
 </nav>
 <main id="main">
-{body}
+{banner}{body}
 </main>
 </div>
 </body>
 </html>"##,
         title = esc(title),
+        banner = crate::update_check::banner(),
         ver = env!("CARGO_PKG_VERSION"),
     )
 }
