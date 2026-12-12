@@ -1,5 +1,6 @@
 mod auth_guard;
 mod doctor;
+mod login_guard;
 mod mcp;
 mod migrate;
 mod oauth;
@@ -15,9 +16,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
-use axum::response::{Html, IntoResponse, Json, Redirect};
+use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use axum::{routing::get, Router};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -271,7 +272,7 @@ async fn main() {
     let max_sessions_per_token = sse::max_sessions_per_token_from_env();
     tracing::info!(max_sessions_per_token, "session_cap_resolved");
 
-    let state = sse::AppState::new(
+    let mut state = sse::AppState::new(
         backend,
         db,
         index_db.clone(),
@@ -282,6 +283,12 @@ async fn main() {
         timezone,
         max_sessions_per_token,
     );
+    state.net = Arc::new(login_guard::NetConfig::from_env().unwrap_or_else(|e| {
+        // Fail closed: never start with a security setting we could not parse.
+        tracing::error!(error = %e, "net_config_invalid");
+        eprintln!("FATAL: {e}");
+        std::process::exit(1);
+    }));
     state.spawn_cleanup();
     state.spawn_backup();
     settings_ui::spawn_settings_cleanup(state.settings_sessions.clone());
@@ -308,17 +315,27 @@ async fn main() {
         )
         .route("/token", axum::routing::post(oauth::handle_token))
         .route("/register", axum::routing::post(oauth::handle_register))
-        .route(
-            "/settings",
-            get(settings_ui::handle_settings_get).post(settings_ui::handle_settings_post),
-        )
-        .route(
-            "/settings/probe",
-            get(settings_ui::handle_settings_probe_get)
-                .post(settings_ui::handle_settings_probe_post),
-        )
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }));
-    tracing::info!(route = "/settings", "settings_ui_active");
+    if state.net.settings_enabled() {
+        let settings_routes = Router::new()
+            .route(
+                "/settings",
+                get(settings_ui::handle_settings_get).post(settings_ui::handle_settings_post),
+            )
+            .route(
+                "/settings/probe",
+                get(settings_ui::handle_settings_probe_get)
+                    .post(settings_ui::handle_settings_probe_post),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                settings_ip_gate,
+            ));
+        app = app.merge(settings_routes);
+        tracing::info!(route = "/settings", "settings_ui_active");
+    } else {
+        tracing::info!("settings_ui_disabled (BSMCP_SETTINGS_ENABLED=false)");
+    }
 
     // Staging upload endpoint for file uploads (50MB limit)
     app = app.route(
@@ -344,7 +361,11 @@ async fn main() {
             .route(
                 "/jobs/index/{id}/cancel",
                 axum::routing::post(handle_cancel_index_job),
-            );
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                settings_cookie_gate,
+            ));
         tracing::info!(route = "/webhooks/bookstack", "semantic_webhook_active");
         tracing::info!(
             route = "/status",
@@ -378,7 +399,12 @@ async fn main() {
     tracing::info!(addr = %addr, "server_listening");
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 /// Webhook handler for BookStack page change events.
@@ -821,6 +847,38 @@ async fn handle_cancel_index_job(
     }
     let _ = header::CONTENT_TYPE;
     Redirect::to("/status").into_response()
+}
+
+/// Allowlist gate for the `/settings` routes (they are only registered when
+/// the UI is enabled).
+async fn settings_ip_gate(
+    State(state): State<sse::AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let ip = state.net.client_ip(peer.ip(), req.headers());
+    match oauth::settings_gate(&state, ip) {
+        Some(r) => r,
+        None => next.run(req).await,
+    }
+}
+
+/// Settings cookie counts only when the settings UI is enabled and the
+/// client IP passes the `/settings` allowlist; otherwise the cookie is
+/// dropped so only Bearer auth remains. Layered on the `/status` + `/jobs`
+/// routes.
+async fn settings_cookie_gate(
+    State(state): State<sse::AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let ip = state.net.client_ip(peer.ip(), req.headers());
+    if !state.net.settings_enabled() || !state.net.settings_ip_allowed(ip) {
+        req.headers_mut().remove(header::COOKIE);
+    }
+    next.run(req).await
 }
 
 async fn handle_status(

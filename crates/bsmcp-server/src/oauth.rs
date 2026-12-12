@@ -1,7 +1,8 @@
 use std::env;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Form;
@@ -311,6 +312,8 @@ pub async fn handle_resource_metadata(
 
 pub async fn handle_authorize(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(params): Query<AuthorizeParams>,
 ) -> Response {
     // Browser settings flow bypasses the OAuth code dance entirely — no PKCE required,
@@ -322,6 +325,12 @@ pub async fn handle_authorize(
         .map(|p| p == "/settings")
         .unwrap_or(false);
 
+    if is_settings_flow {
+        let ip = state.net.client_ip(peer.ip(), &headers);
+        if let Some(r) = settings_gate(&state, ip) {
+            return r;
+        }
+    }
     if !is_settings_flow {
         if params.response_type != "code" {
             return oauth_error(
@@ -341,26 +350,61 @@ pub async fn handle_authorize(
     Html(render_login_form(&params, &state.backend, None)).into_response()
 }
 
+/// `/settings` disabled -> 404; client IP outside the allowlist -> 403.
+/// Shared by the settings routes, the `/authorize?return_to=/settings` flow
+/// and the `/status` cookie path.
+pub(crate) fn settings_gate(state: &AppState, ip: IpAddr) -> Option<Response> {
+    if !state.net.settings_enabled() {
+        return Some(StatusCode::NOT_FOUND.into_response());
+    }
+    if !state.net.settings_ip_allowed(ip) {
+        crate::login_guard::audit("settings", "denied", "ip_not_allowed", ip, None);
+        return Some(StatusCode::FORBIDDEN.into_response());
+    }
+    None
+}
+
+fn too_many(retry: std::time::Duration, msg: &str) -> Response {
+    let mut resp = oauth_error(StatusCode::TOO_MANY_REQUESTS, "invalid_request", Some(msg));
+    if let Ok(v) = crate::login_guard::retry_after_secs(retry).parse() {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
 pub async fn handle_authorize_submit(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<AuthorizeFormSubmit>,
 ) -> Response {
-    {
-        let mut rl = state.authorize_rate_limit.lock().await;
-        if rl.check().is_err() {
-            return oauth_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "invalid_request",
-                Some("Too many authorization attempts, try again later"),
-            );
-        }
-    }
-
     let is_settings_flow = form
         .return_to
         .as_deref()
         .map(|p| p == "/settings")
         .unwrap_or(false);
+    let flow = if is_settings_flow {
+        "settings"
+    } else {
+        "oauth"
+    };
+    let ip = state.net.client_ip(peer.ip(), &headers);
+
+    if is_settings_flow {
+        if let Some(r) = settings_gate(&state, ip) {
+            return r;
+        }
+    }
+    if let Err(retry) = state.authorize_guard.check(ip, Instant::now()) {
+        crate::login_guard::audit(
+            flow,
+            "blocked",
+            "rate_limited_or_backoff",
+            ip,
+            Some(&form.token_id),
+        );
+        return too_many(retry, "Too many authorization attempts, try again later");
+    }
 
     if !is_settings_flow && form.response_type != "code" {
         return oauth_error(
@@ -377,6 +421,17 @@ pub async fn handle_authorize_submit(
         CredentialCheck::Valid => None,
         CredentialCheck::Rejected(e) => {
             tracing::warn!(error = %e, "oauth_credential_validation_rejected");
+            crate::login_guard::audit(
+                flow,
+                "failure",
+                "invalid_credentials",
+                ip,
+                Some(&form.token_id),
+            );
+            if let Some(d) = state.authorize_guard.record_failure(ip, Instant::now()) {
+                crate::login_guard::audit(flow, "blocked", "too_many_failures", ip, None);
+                return too_many(d, "Too many failed attempts, try again later");
+            }
             Some("Invalid API token. Check your Token ID and Secret.")
         }
         CredentialCheck::Unavailable(e) => {
@@ -384,6 +439,16 @@ pub async fn handle_authorize_submit(
             Some("Couldn't reach the knowledge base to check that token. Try again in a moment.")
         }
     };
+    if form_error.is_none() {
+        state.authorize_guard.record_success(ip);
+        crate::login_guard::audit(
+            flow,
+            "success",
+            "valid_credentials",
+            ip,
+            Some(&form.token_id),
+        );
+    }
     if let Some(msg) = form_error {
         let params = AuthorizeParams {
             response_type: form.response_type.clone(),
@@ -758,16 +823,15 @@ fn compute_s256_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)
 }
 
-pub async fn handle_register(State(state): State<AppState>, body: String) -> Response {
-    {
-        let mut rl = state.register_rate_limit.lock().await;
-        if rl.check().is_err() {
-            return oauth_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "invalid_request",
-                Some("Too many registration attempts, try again later"),
-            );
-        }
+pub async fn handle_register(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let ip = state.net.client_ip(peer.ip(), &headers);
+    if let Err(retry) = state.register_guard.check(ip, Instant::now()) {
+        return too_many(retry, "Too many registration attempts, try again later");
     }
 
     let request: Value = match serde_json::from_str(&body) {

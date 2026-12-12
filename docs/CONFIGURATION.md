@@ -35,6 +35,9 @@
 | `BSMCP_BOOKSTACK_PER_TOKEN_RATE_LIMIT_PER_MIN` | No | `60` | Per-credential budget in each process (initial burst: 90 requests). The Compose services all use 60 by default. |
 | `BSMCP_MAX_SESSIONS_PER_TOKEN` | No | `5` | Concurrent legacy SSE sessions allowed per API token. Raise it when one token is shared by several MCP clients on a host. Zero or unparseable values fall back to the default. |
 | `BSMCP_STRUCTURE_CACHE_TTL_SECS` | No | `60` | How long the `initialize` structure blurb is cached, per instance + API token. Without it every client connect re-enumerates the whole shelf tree (~1 API call per shelf). `0` disables caching. Tool responses are never cached, and a sweep that hit upstream errors is never cached. The cache is per process, so at N replicas expect the hit rate to divide by N. |
+| `BSMCP_TRUSTED_PROXIES` | No | unset | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted. Unset = the socket peer address is the client IP and `X-Forwarded-For` is ignored. Malformed entries stop startup. See [Login hardening](#login-hardening). |
+| `BSMCP_SETTINGS_ENABLED` | No | `true` | `false` removes `/settings` (404), the `/authorize?return_to=/settings` flow and the settings-cookie path on `/status`. Any other non-boolean value stops startup. |
+| `BSMCP_SETTINGS_ALLOWED_IPS` | No | unset (everyone) | Comma-separated IPs/CIDRs allowed to reach `/settings`, the settings login flow and the `/status` cookie path (others get 403; Bearer auth on `/status` is unaffected). Malformed entries stop startup. |
 
 ### BookStack API request limits
 
@@ -47,6 +50,16 @@ For the default BookStack setting, keep `BSMCP_BOOKSTACK_PER_TOKEN_RATE_LIMIT_PE
 3. Run wide and concurrent searches with the intended client accounts. Watch BookStack's HTTP 429s, MCP response `stats.acl_unverified`/`stats.warning`, latency, and BookStack CPU/RAM. Reduce limits or concurrency if results are incomplete. An ACL timeout fails closed and withholds the page; raising the limit alone does not fix a slow BookStack instance.
 
 Each replica has its own buckets. If several replicas or other integrations share an account, plan their **aggregate** traffic against BookStack's per-user limit; these environment settings do not enforce a distributed cap. Avoid exposing a larger BookStack budget without monitoring, because it permits higher load from any API client using that account.
+
+### Login hardening
+
+`POST /authorize` and `POST /register` are limited **per client IP** (20 and 10 attempts/min). There is deliberately **no global ceiling**: a shared bucket would let one attacker lock every admin out. Memory is bounded (10,000 tracked clients, least recently seen evicted). IPv6 clients are tracked per `/64`.
+
+After 5 consecutive rejected logins from one IP, that IP is blocked for 30 s, doubling per further failure up to 15 min (HTTP 429 + `Retry-After`). A successful login resets the counter. Failed logins, successes and blocks are logged as `login_audit` events (fields: `flow`, `outcome`, `reason`, `ip`, `token_ref`); `token_ref` is a short SHA-256 prefix of the token **id**, and secrets are never logged.
+
+**Reverse proxy:** by default the client IP is the TCP peer. Behind a proxy that is the proxy's address, so every user shares one bucket and a failing client can block everyone. Set `BSMCP_TRUSTED_PROXIES` to the proxy's address/CIDR (e.g. `172.18.0.0/16`); the server then uses the right-most `X-Forwarded-For` hop that is not itself trusted. Make sure the proxy appends the real peer address to `X-Forwarded-For`, and never list ranges that untrusted clients can reach directly.
+
+`/settings` only needs to be reachable by admins; MCP clients need just `/mcp*`, `/authorize`, `/token`, `/register` and `/.well-known/*`. Besides `BSMCP_SETTINGS_ENABLED` / `BSMCP_SETTINGS_ALLOWED_IPS`, also restrict `/settings` (and `/status`) at the reverse proxy (IP allowlist or VPN/SSO in front); that is the stronger control.
 
 #### Embedder Variables
 

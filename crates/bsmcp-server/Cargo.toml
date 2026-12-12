@@ -39,3 +39,4 @@ openssl = { version = "0.10", features = ["vendored"] }
 # axum. axum::Form delegates to serde_urlencoded internally, so the dev-dep
 # matches the production codepath.
 serde_urlencoded = "0.7"
+tracing-subscriber = { workspace = true }
