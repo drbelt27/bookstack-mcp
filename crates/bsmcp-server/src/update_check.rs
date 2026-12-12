@@ -2,7 +2,7 @@
 //!
 //! Notice only: no download, no update, no container control.
 //! - Asks the GitHub releases API for the latest release of one hardcoded
-//!   repository, at most every `CHECK_INTERVAL` (6 h), and caches the answer
+//!   repository, at most every `CHECK_INTERVAL` (6 h; 15 min after a failure), and caches the answer
 //!   in memory.
 //! - Sends nothing about this instance: fixed URL, generic User-Agent.
 //! - `BSMCP_UPDATE_CHECK=false` (also `0`, `off`, `no`) turns it off: no task, no request.
@@ -19,6 +19,8 @@ const API_URL: &str = "https://api.github.com/repos/drbelt27/bookstack-mcp/relea
 /// Release pages must live under this prefix on github.com.
 const RELEASE_PATH_PREFIX: &str = "/drbelt27/bookstack-mcp/";
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// Retry sooner after a failure than after a success.
+const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_ATTEMPTS: u32 = 2;
 const MAX_BODY: usize = 256 * 1024;
 
@@ -115,41 +117,74 @@ where
     false
 }
 
-async fn fetch_github(client: &reqwest::Client) -> Result<String, String> {
-    let r = client
-        .get(API_URL)
+/// GET `url`; the body is read in chunks and abandoned at `MAX_BODY`, so a hostile or
+/// broken peer cannot make us buffer more than that.
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let mut r = client
+        .get(url)
         .header("accept", "application/vnd.github+json")
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
     if !r.status().is_success() {
+        // Redirects are disabled on the client, so a 3xx lands here too.
         return Err(format!("status {}", r.status()));
     }
-    let b = r.bytes().await.map_err(|e| e.without_url().to_string())?;
-    if b.len() > MAX_BODY {
+    if r.content_length().is_some_and(|n| n > MAX_BODY as u64) {
         return Err("response too large".into());
     }
-    String::from_utf8(b.to_vec()).map_err(|_| "not utf-8".into())
+    let mut body = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len() + c.len() > MAX_BODY {
+            return Err("response too large".into());
+        }
+        body.extend_from_slice(&c);
+    }
+    String::from_utf8(body).map_err(|_| "not utf-8".into())
 }
 
-/// Start the background check unless disabled. Never panics, never blocks startup.
+/// Start the background check unless disabled (no task, no request then).
+/// Never panics, never blocks startup. Waits `CHECK_INTERVAL` after a success
+/// and `RETRY_INTERVAL` after a failure. Returns whether a task was started.
+fn start<F, Fut>(var: Option<&str>, cache: &'static Cache, fetch: F) -> bool
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String, String>> + Send,
+{
+    if !enabled(var) {
+        return false;
+    }
+    tokio::spawn(async move {
+        loop {
+            let wait = if refresh(cache, &fetch).await {
+                CHECK_INTERVAL
+            } else {
+                RETRY_INTERVAL
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+    true
+}
+
 pub fn spawn() {
-    if !enabled(std::env::var("BSMCP_UPDATE_CHECK").ok().as_deref()) {
+    let var = std::env::var("BSMCP_UPDATE_CHECK").ok();
+    if !enabled(var.as_deref()) {
         tracing::info!("update_check_disabled (BSMCP_UPDATE_CHECK=false)");
         return;
     }
     let Ok(client) = reqwest::Client::builder()
         .user_agent("bookstack-mcp-update-check")
         .timeout(Duration::from_secs(10))
+        // A redirect could send us to another host: treat it as a failure.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return;
     };
-    tokio::spawn(async move {
-        loop {
-            refresh(&CACHE, || fetch_github(&client)).await;
-            tokio::time::sleep(CHECK_INTERVAL).await;
-        }
+    start(var.as_deref(), &CACHE, move || {
+        let client = client.clone();
+        async move { fetch(&client, API_URL).await }
     });
 }
 
@@ -164,6 +199,11 @@ pub fn render_banner(latest: Option<&Latest>, current: &str) -> String {
         ),
         _ => String::new(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_for_test(l: Latest) {
+    *CACHE.lock().unwrap() = Some(l);
 }
 
 /// Banner for the running version, from the in-memory cache.
@@ -289,10 +329,88 @@ mod tests {
         assert!(!b.contains("<script") && !b.contains("<img"));
     }
 
+    fn leaked_cache() -> &'static Cache {
+        Box::leak(Box::new(Mutex::new(None)))
+    }
+
+    #[tokio::test]
+    async fn disabled_setting_makes_no_request_and_enabled_does() {
+        let calls = std::sync::Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let counting = move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(GOOD.to_string())
+            }
+        };
+        assert!(!start(Some("false"), leaked_cache(), counting.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "disabled: zero fetches");
+        let cache = leaked_cache();
+        assert!(start(None, cache, counting));
+        for _ in 0..50 {
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Local server: `/big` streams more than MAX_BODY with no Content-Length,
+    /// `/bigcl` declares it, `/redir` redirects, `/ok` returns the fixture.
+    async fn serve() -> String {
+        use axum::{body::Body, response::Redirect, routing::get, Router};
+        let app = Router::new()
+            .route(
+                "/big",
+                get(|| async {
+                    let chunks = (0..20).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 32 * 1024]));
+                    Body::from_stream(futures::stream::iter(chunks))
+                }),
+            )
+            .route("/bigcl", get(|| async { vec![b'a'; MAX_BODY + 1] }))
+            .route("/redir", get(|| async { Redirect::temporary("/ok") }))
+            .route("/ok", get(|| async { GOOD }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn fetch_caps_body_and_refuses_redirects() {
+        let base = serve().await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        assert_eq!(fetch(&client, &format!("{base}/ok")).await.unwrap(), GOOD);
+        for path in ["/big", "/bigcl"] {
+            let e = fetch(&client, &format!("{base}{path}")).await.unwrap_err();
+            assert!(e.contains("too large"), "{path}: {e}");
+        }
+        let e = fetch(&client, &format!("{base}/redir")).await.unwrap_err();
+        assert!(e.contains("302") || e.contains("307"), "{e}");
+    }
+
     #[test]
-    fn page_shows_banner_slot_and_failure_leaves_page_working() {
-        // Empty cache (never reached GitHub): the shell renders and has no banner.
-        let h = crate::admin_ui::page(None, crate::admin_ui::Features::ALL, "T", "", "<p>x</p>");
-        assert!(h.contains("<p>x</p>") && !h.contains("role=\"status\""));
+    fn banner_is_only_added_to_ok_admin_responses() {
+        use crate::admin_ui::{respond, unauthorized, Features};
+        seed_for_test(Latest {
+            tag: "v999.0.0".into(),
+            url: "https://github.com/drbelt27/bookstack-mcp/releases/tag/v999.0.0".into(),
+        });
+        let text = |r: axum::response::Response| {
+            String::from_utf8_lossy(
+                &futures::executor::block_on(axum::body::to_bytes(r.into_body(), 1 << 20)).unwrap(),
+            )
+            .to_string()
+        };
+        let page = crate::admin_ui::page(None, Features::ALL, "T", "", "<p>x</p>");
+        assert!(text(respond(axum::http::StatusCode::OK, page.clone())).contains("v999.0.0"));
+        assert!(!text(respond(axum::http::StatusCode::FORBIDDEN, page)).contains("v999.0.0"));
+        assert!(!text(unauthorized(Features::ALL)).contains("v999.0.0"));
     }
 }

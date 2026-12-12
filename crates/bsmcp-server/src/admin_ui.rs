@@ -92,13 +92,12 @@ pub fn page(current: Option<&str>, feat: Features, title: &str, head: &str, body
 <ul>{nav}</ul>
 </nav>
 <main id="main">
-{banner}{body}
+{body}
 </main>
 </div>
 </body>
 </html>"##,
         title = esc(title),
-        banner = crate::update_check::banner(),
         ver = env!("CARGO_PKG_VERSION"),
     )
 }
@@ -114,6 +113,16 @@ const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
 
 /// HTML response with the admin security headers.
 pub fn respond(status: StatusCode, html: String) -> Response {
+    // The update notice goes only on successful (authenticated) pages, never on 401/403 and friends.
+    let html = if status == StatusCode::OK {
+        html.replacen(
+            "<main id=\"main\">\n",
+            &format!("<main id=\"main\">\n{}", crate::update_check::banner()),
+            1,
+        )
+    } else {
+        html
+    };
     (status, SECURITY_HEADERS, Html(html)).into_response()
 }
 
