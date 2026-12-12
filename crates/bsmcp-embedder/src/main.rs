@@ -933,6 +933,7 @@ async fn job_queue_worker(
     let batch_size: usize = env::var("BSMCP_EMBED_BATCH_SIZE")
         .ok()
         .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
         .unwrap_or(32);
     // BSMCP_JOB_TIMEOUT_SECS supersedes the legacy BSMCP_EMBED_JOB_TIMEOUT.
     // The new var matches the worker + reconciler naming so all three share
