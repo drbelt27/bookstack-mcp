@@ -62,15 +62,15 @@ impl Cidr {
         };
         let addr = normalize(
             a.parse::<IpAddr>()
-                .map_err(|_| format!("invalid IP/CIDR '{s}'"))?,
+                .map_err(|_| "invalid IP/CIDR entry".to_string())?,
         );
         let max = bits(addr).1;
         let prefix = match p {
             None => max,
             Some(p) => {
-                let n: u8 = p.parse().map_err(|_| format!("invalid prefix in '{s}'"))?;
+                let n: u8 = p.parse().map_err(|_| "invalid CIDR prefix".to_string())?;
                 if n > max {
-                    return Err(format!("prefix out of range in '{s}'"));
+                    return Err("CIDR prefix out of range".to_string());
                 }
                 n
             }
@@ -106,7 +106,7 @@ fn parse_list(raw: &str, var: &str) -> Result<Vec<Cidr>, String> {
         .map(|s| Cidr::parse(s).map_err(|e| format!("{var}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
     if list.is_empty() {
-        return Err(format!("{var}: no valid entries in '{raw}'"));
+        return Err(format!("{var}: no valid entries"));
     }
     Ok(list)
 }
@@ -144,11 +144,7 @@ impl NetConfig {
             None => true,
             Some(s) if s.is_empty() || s == "true" || s == "1" => true,
             Some(s) if s == "false" || s == "0" => false,
-            Some(s) => {
-                return Err(format!(
-                    "BSMCP_SETTINGS_ENABLED: expected true/false, got '{s}'"
-                ))
-            }
+            Some(_) => return Err("BSMCP_SETTINGS_ENABLED: expected true/false".to_string()),
         };
         Ok(Self {
             trusted_proxies: parse_list(trusted_proxies.unwrap_or(""), "BSMCP_TRUSTED_PROXIES")?,
