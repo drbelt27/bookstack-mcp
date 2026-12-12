@@ -180,6 +180,83 @@ impl CascadeMultipliers {
     }
 }
 
+/// Embedder tunables an admin can change at run time (issue #48). `None` = no
+/// override, the environment default applies. The embedder re-reads these at
+/// the start of every job, so changes need no restart. Secrets (the provider
+/// API key) are deliberately NOT here: they live in their own encrypted column.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+    /// Provider base URL. Read when the embedder starts (provider objects are
+    /// built once), so unlike the two above this one needs a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+}
+
+pub const EMBED_BATCH_MAX: u32 = 512;
+pub const EMBED_DELAY_MAX_MS: u64 = 60_000;
+pub const EMBED_API_KEY_MAX_LEN: usize = 1024;
+
+impl EmbedSettings {
+    /// Reject out-of-range or malformed values with a message safe to show.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(n) = self.batch_size {
+            if !(1..=EMBED_BATCH_MAX).contains(&n) {
+                return Err(format!(
+                    "Batch size must be between 1 and {EMBED_BATCH_MAX}."
+                ));
+            }
+        }
+        if let Some(n) = self.delay_ms {
+            if n > EMBED_DELAY_MAX_MS {
+                return Err(format!(
+                    "Delay must be between 0 and {EMBED_DELAY_MAX_MS} ms."
+                ));
+            }
+        }
+        if let Some(u) = &self.api_url {
+            let ok = u.len() <= 2048
+                && url::Url::parse(u).is_ok_and(|p| {
+                    matches!(p.scheme(), "http" | "https")
+                        && p.host_str().is_some()
+                        && p.username().is_empty()
+                        && p.password().is_none()
+                });
+            if !ok {
+                return Err(
+                    "API URL must be an http(s) URL with a host and no embedded credentials."
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Effective values: override, else the supplied environment default.
+    pub fn effective_batch_size(&self, env_default: usize) -> usize {
+        self.batch_size.map_or(env_default, |n| n as usize)
+    }
+    pub fn effective_delay_ms(&self, env_default: u64) -> u64 {
+        self.delay_ms.unwrap_or(env_default)
+    }
+}
+
+/// A provider API key must be a single printable token of bounded length.
+pub fn validate_embed_api_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.len() > EMBED_API_KEY_MAX_LEN
+        || key.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "API key must be 1-{EMBED_API_KEY_MAX_LEN} characters with no whitespace."
+        ));
+    }
+    Ok(())
+}
+
 /// Server-instance settings shared by all users on the same BookStack.
 ///
 /// Single-row table. Admin-only writes (the settings UI silently drops
@@ -196,6 +273,10 @@ pub struct GlobalSettings {
     /// boot.
     #[serde(default)]
     pub cascade_multipliers: CascadeMultipliers,
+
+    /// Embedder runtime overrides (issue #48). Persisted as one JSON blob.
+    #[serde(default)]
+    pub embed: EmbedSettings,
 
     /// Hash of the first token_id that set these values (informational).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +334,72 @@ mod tests {
         };
         let v = m.validated();
         assert_eq!((v.stage1, v.stage2, v.stage3, v.stage4), (4, 3, 2, 1));
+    }
+
+    #[test]
+    fn embed_settings_validation_bounds() {
+        let ok = EmbedSettings {
+            batch_size: Some(1),
+            delay_ms: Some(0),
+            api_url: Some("https://api.example.com/v1".into()),
+        };
+        assert!(ok.validate().is_ok());
+        assert!(EmbedSettings::default().validate().is_ok());
+        for bad in [
+            EmbedSettings {
+                batch_size: Some(0),
+                ..Default::default()
+            },
+            EmbedSettings {
+                batch_size: Some(EMBED_BATCH_MAX + 1),
+                ..Default::default()
+            },
+            EmbedSettings {
+                delay_ms: Some(EMBED_DELAY_MAX_MS + 1),
+                ..Default::default()
+            },
+            EmbedSettings {
+                api_url: Some("ftp://x.example".into()),
+                ..Default::default()
+            },
+            EmbedSettings {
+                api_url: Some("javascript:alert(1)".into()),
+                ..Default::default()
+            },
+            EmbedSettings {
+                api_url: Some("https://u:p@x.example".into()),
+                ..Default::default()
+            },
+            EmbedSettings {
+                api_url: Some("not a url".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn embed_effective_values_fall_back_to_env_default() {
+        let none = EmbedSettings::default();
+        assert_eq!(none.effective_batch_size(32), 32);
+        assert_eq!(none.effective_delay_ms(50), 50);
+        let set = EmbedSettings {
+            batch_size: Some(8),
+            delay_ms: Some(0),
+            api_url: None,
+        };
+        assert_eq!(set.effective_batch_size(32), 8);
+        assert_eq!(set.effective_delay_ms(50), 0);
+    }
+
+    #[test]
+    fn embed_api_key_validation() {
+        assert!(validate_embed_api_key("sk-abc123").is_ok());
+        assert!(validate_embed_api_key("").is_err());
+        assert!(validate_embed_api_key("a b").is_err());
+        assert!(validate_embed_api_key("a\nb").is_err());
+        assert!(validate_embed_api_key(&"x".repeat(EMBED_API_KEY_MAX_LEN + 1)).is_err());
     }
 
     #[test]

@@ -406,7 +406,7 @@ async fn run_worker(
 /// listener on `/embed` + `/rerank` + `/health`, plus the embed job
 /// queue worker. This is the v0.12.x main-body, refactored only to
 /// accept the pre-opened `db` and the `role` so `/health` can surface it.
-async fn run_embedder(_db: Arc<dyn DbBackend>, db: Arc<dyn SemanticDb>, role: Role) {
+async fn run_embedder(settings_db: Arc<dyn DbBackend>, db: Arc<dyn SemanticDb>, role: Role) {
     // Initialize semantic tables
     db.init_semantic_tables()
         .await
@@ -431,6 +431,20 @@ async fn run_embedder(_db: Arc<dyn DbBackend>, db: Arc<dyn SemanticDb>, role: Ro
     let provider = env::var("BSMCP_EMBED_PROVIDER")
         .unwrap_or_else(|_| "local".into())
         .to_lowercase();
+    // DB-stored values win over env; a stored value that fails validation or
+    // decryption is ignored (env stays in force) rather than trusted.
+    let stored_url = settings_db.get_global_settings().await.ok().and_then(|g| {
+        g.embed
+            .validate()
+            .is_ok()
+            .then_some(g.embed.api_url)
+            .flatten()
+    });
+    let stored_key = settings_db.get_embed_api_key().await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "embed_api_key_unreadable_using_env");
+        None
+    });
+    let _ = PROVIDER_OVERRIDES.set((stored_key, stored_url));
     validate_embedder_env(&provider);
 
     // Start HTTP server for /embed endpoint
@@ -498,16 +512,34 @@ async fn run_embedder(_db: Arc<dyn DbBackend>, db: Arc<dyn SemanticDb>, role: Ro
             loaded.dims,
         );
         let _ = load_state.loaded.set(loaded);
-        job_queue_worker(db, embedder, worker_id, model_name, dims).await;
+        job_queue_worker(db, settings_db, embedder, worker_id, model_name, dims).await;
     });
 
     axum::serve(listener, app).await.unwrap();
 }
 
+/// Admin-set provider API key / URL (issue #48), loaded once at start-up.
+/// Provider objects are built once, so these two need a restart to change.
+static PROVIDER_OVERRIDES: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+
+fn embed_api_key() -> Option<String> {
+    PROVIDER_OVERRIDES
+        .get()
+        .and_then(|o| o.0.clone())
+        .or_else(|| env::var("BSMCP_EMBED_API_KEY").ok())
+}
+
+fn embed_api_url() -> Option<String> {
+    PROVIDER_OVERRIDES
+        .get()
+        .and_then(|o| o.1.clone())
+        .or_else(|| env::var("BSMCP_EMBED_API_URL").ok())
+}
+
 /// Fail-fast checks for config errors that retrying cannot fix.
 fn validate_embedder_env(provider: &str) {
     if matches!(provider, "openai" | "voyage") {
-        env::var("BSMCP_EMBED_API_KEY").unwrap_or_else(|_| {
+        embed_api_key().unwrap_or_else(|| {
             panic!(
                 "BSMCP_EMBED_API_KEY is required when BSMCP_EMBED_PROVIDER={provider} (role=embedder)"
             )
@@ -524,13 +556,12 @@ fn validate_embedder_env(provider: &str) {
 async fn load_embedder(provider: &str) -> Result<(Arc<dyn Embedder>, String, usize), String> {
     Ok(match provider {
         "openai" => {
-            let api_key = env::var("BSMCP_EMBED_API_KEY").expect(
+            let api_key = embed_api_key().expect(
                 "BSMCP_EMBED_API_KEY is required when BSMCP_EMBED_PROVIDER=openai (role=embedder)",
             );
             let model =
                 env::var("BSMCP_EMBED_MODEL").unwrap_or_else(|_| DEFAULT_OPENAI_MODEL.into());
-            let base_url = env::var("BSMCP_EMBED_API_URL")
-                .ok()
+            let base_url = embed_api_url()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://api.openai.com".into());
 
@@ -562,13 +593,12 @@ async fn load_embedder(provider: &str) -> Result<(Arc<dyn Embedder>, String, usi
             (Arc::new(e), model, dims)
         }
         "voyage" => {
-            let api_key = env::var("BSMCP_EMBED_API_KEY").expect(
+            let api_key = embed_api_key().expect(
                 "BSMCP_EMBED_API_KEY is required when BSMCP_EMBED_PROVIDER=voyage (role=embedder)",
             );
             let model =
                 env::var("BSMCP_EMBED_MODEL").unwrap_or_else(|_| DEFAULT_VOYAGE_MODEL.into());
-            let base_url = env::var("BSMCP_EMBED_API_URL")
-                .ok()
+            let base_url = embed_api_url()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://api.voyageai.com".into());
 
@@ -602,8 +632,7 @@ async fn load_embedder(provider: &str) -> Result<(Arc<dyn Embedder>, String, usi
         "ollama" => {
             let model =
                 env::var("BSMCP_EMBED_MODEL").unwrap_or_else(|_| DEFAULT_OLLAMA_MODEL.into());
-            let base_url =
-                env::var("BSMCP_EMBED_API_URL").unwrap_or_else(|_| "http://localhost:11434".into());
+            let base_url = embed_api_url().unwrap_or_else(|| "http://localhost:11434".into());
 
             // Auto-detect dimensions unless explicitly set
             let dims: usize =
@@ -914,9 +943,34 @@ async fn init_reranker() -> Option<Arc<dyn Reranker>> {
     }
 }
 
+/// Admin overrides (issue #48) over the env defaults, re-read for every job so
+/// a change applies to the next job without a restart. A failed or invalid
+/// read falls back to the env defaults.
+async fn effective_job_tuning(
+    db: &dyn DbBackend,
+    env_delay_ms: u64,
+    env_batch_size: usize,
+) -> (u64, usize) {
+    match db.get_global_settings().await {
+        Ok(g) if g.embed.validate().is_ok() => (
+            g.embed.effective_delay_ms(env_delay_ms),
+            g.embed.effective_batch_size(env_batch_size),
+        ),
+        Ok(_) => {
+            tracing::error!("embed_settings_invalid_using_env_defaults");
+            (env_delay_ms, env_batch_size)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "embed_settings_read_failed_using_env_defaults");
+            (env_delay_ms, env_batch_size)
+        }
+    }
+}
+
 /// Background job queue worker. Polls for pending embed jobs and processes them.
 async fn job_queue_worker(
     db: Arc<dyn SemanticDb>,
+    settings_db: Arc<dyn DbBackend>,
     embedder: Arc<dyn Embedder>,
     worker_id: String,
     model_name: String,
@@ -926,11 +980,11 @@ async fn job_queue_worker(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
-    let delay_ms: u64 = env::var("BSMCP_EMBED_DELAY_MS")
+    let env_delay_ms: u64 = env::var("BSMCP_EMBED_DELAY_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(50);
-    let batch_size: usize = env::var("BSMCP_EMBED_BATCH_SIZE")
+    let env_batch_size: usize = env::var("BSMCP_EMBED_BATCH_SIZE")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
@@ -972,8 +1026,8 @@ async fn job_queue_worker(
 
     tracing::info!(
         poll_interval_s = poll_interval,
-        delay_ms,
-        batch_size,
+        delay_ms = env_delay_ms,
+        batch_size = env_batch_size,
         job_timeout_s = job_timeout,
         failure_threshold,
         consecutive_abort,
@@ -1060,6 +1114,8 @@ async fn job_queue_worker(
         match db.claim_next_job(&worker_id).await {
             Ok(Some(job)) => {
                 tracing::info!(job_id = job.id, scope = %job.scope, "embedder_job_claimed");
+                let (delay_ms, batch_size) =
+                    effective_job_tuning(settings_db.as_ref(), env_delay_ms, env_batch_size).await;
                 let result = pipeline::run_pipeline(
                     &db,
                     &embedder,
@@ -1241,5 +1297,29 @@ mod tests {
         assert_eq!(body.0["state"], "loading");
         let (code, _) = ready_response(true, &status);
         assert_eq!(code, StatusCode::OK);
+    }
+
+    /// Issue #48 — overrides apply to the very next call (= next job) with no
+    /// restart, an unset value falls back to env, an invalid stored value is
+    /// ignored.
+    #[tokio::test]
+    async fn job_tuning_rereads_settings_each_call() {
+        let path = std::env::temp_dir().join(format!("bsmcp-emb48-{}.db", uuid::Uuid::new_v4()));
+        let db =
+            bsmcp_db_sqlite::SqliteDb::open(&path, "test-encryption-key-thirty-two-chars-long");
+        assert_eq!(effective_job_tuning(&db, 50, 32).await, (50, 32));
+        let mut g = db.get_global_settings().await.unwrap();
+        g.embed.batch_size = Some(4);
+        g.embed.delay_ms = Some(0);
+        db.save_global_settings(&g, "h").await.unwrap();
+        assert_eq!(effective_job_tuning(&db, 50, 32).await, (0, 4));
+        g.embed.batch_size = Some(9);
+        db.save_global_settings(&g, "h").await.unwrap();
+        assert_eq!(effective_job_tuning(&db, 50, 32).await, (0, 9));
+        g.embed.batch_size = Some(0); // bypassed validation: must not be trusted
+        db.save_global_settings(&g, "h").await.unwrap();
+        assert_eq!(effective_job_tuning(&db, 50, 32).await, (50, 32));
+        drop(db);
+        std::fs::remove_file(&path).ok();
     }
 }

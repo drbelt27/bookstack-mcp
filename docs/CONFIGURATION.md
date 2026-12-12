@@ -115,6 +115,8 @@ After 5 consecutive rejected logins from one IP, that IP is blocked for 30 s, do
 | `BSMCP_RERANK_API_KEY` | If voyage/openai | - | API key for external rerank provider. |
 | `BSMCP_RERANK_API_URL` | If openai | (per provider) | Base URL. Voyage defaults to `https://api.voyageai.com`; openai requires explicit URL. |
 
+> Admin override (issue #48): `BSMCP_EMBED_BATCH_SIZE`, `BSMCP_EMBED_DELAY_MS`, `BSMCP_EMBED_API_URL` and `BSMCP_EMBED_API_KEY` can be overridden by an admin in `/settings` ("Embedder"). Batch size and delay apply from the next job; URL and key apply when the embedder starts. The key is stored encrypted and is write-only. Provider, model and `BSMCP_ENCRYPTION_KEY` stay environment-only.
+
 #### Role Selector
 
 The embedder image hosts both the embedder loop and the reconciliation worker loop. Select which runs per container via `--role` (CLI flag, primary) or `BSMCP_ROLE` (env fallback). Default is `embedder`.
