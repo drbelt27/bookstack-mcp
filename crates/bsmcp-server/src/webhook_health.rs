@@ -104,6 +104,8 @@ pub async fn bump_accepted(db: &dyn IndexDb, now: i64) {
         .unwrap_or(0);
     let _ = db.set_index_meta(&key, &(n + 1).to_string()).await;
 }
+// Day keys are never deleted: IndexDb has no delete, and one tiny row a day
+// (about 365 a year) is not worth a trait change. Only COUNT_DAYS are read.
 
 pub async fn load_snapshot(db: &dyn IndexDb, now: i64) -> Snapshot {
     let get = |k: String| async move { db.get_index_meta(&k).await.ok().flatten() };
@@ -304,7 +306,7 @@ pub fn render_body(s: &Snapshot, public_url: Option<&str>, last_test: Option<&st
 
     h.push_str("<h2>Self-test</h2>");
     match public_url {
-        Some(_) => h.push_str(r#"<p>Sends a marked test event to this server's own public webhook URL (from configuration). It creates no index job.</p><form method="post" action="/webhooks/test"><button type="submit">Run self-test</button></form>"#),
+        Some(u) => h.push_str(&format!(r#"<p>Sends a marked test event to this server's own public webhook URL (from configuration). It creates no index job.</p><p class="warn">The test sends your real webhook secret in the X-Webhook-Secret header to <code>{}</code>. If BSMCP_PUBLIC_DOMAIN is mistyped or points at a host you do not control, that host receives the secret: check the URL first.</p><form method="post" action="/webhooks/test"><button type="submit">Run self-test</button></form>"#, esc(u))),
         None => h.push_str(r#"<p class="warn">BSMCP_PUBLIC_DOMAIN is not set, so there is no public URL to test.</p>"#),
     }
     if let Some(v) = last_test.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()) {
@@ -597,6 +599,7 @@ mod tests {
         assert!(!h.contains(secret));
         assert!(h.contains("&lt;YOUR_BSMCP_WEBHOOK_SECRET&gt;"));
         assert!(h.contains("https://mcp.example.com/webhooks/bookstack"));
+        assert!(h.contains("sends your real webhook secret"));
         for name in ["nginx", "Caddy", "Apache", "BSMCP_SETTINGS_ALLOWED_IPS"] {
             assert!(h.contains(name), "{name}");
         }
