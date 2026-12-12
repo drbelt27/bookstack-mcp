@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use bsmcp_common::db::IndexDb;
+use bsmcp_common::embed_failures::{self, FailedPage};
 
 use crate::admin_ui::{esc, forbidden, page, respond, unauthorized, Features};
 use crate::login_guard::GuardStats;
@@ -119,6 +121,16 @@ pub fn global() -> &'static SearchStats {
     S.get_or_init(Default::default)
 }
 
+const ADMIN_LOGIN_KEY: &str = "last_admin_login_at";
+
+/// Remember when an admin last opened a settings session: a timestamp only,
+/// no identity, address or token. Best effort.
+pub async fn record_admin_login(db: &dyn IndexDb) {
+    let _ = db
+        .set_index_meta(ADMIN_LOGIN_KEY, &now_secs().to_string())
+        .await;
+}
+
 pub fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -137,8 +149,12 @@ pub struct Data {
     pub queue_pending: usize,
     pub queue_running: usize,
     pub failed_jobs: usize,
+    pub failed_pages: Vec<FailedPage>,
+    pub last_admin_login: Option<String>,
     pub embedder: Option<EmbedderInfo>,
     pub recent_errors: Vec<String>,
+    /// Embedder process errors from `/health`: (unix time, fixed label), newest first.
+    pub embedder_errors: Vec<(i64, String)>,
     pub search: Snapshot,
     pub security: GuardStats,
 }
@@ -199,23 +215,53 @@ pub fn render_body(d: &Data) -> String {
             .collect();
         format!("<h3>Recent job errors</h3><ul>{items}</ul>")
     };
+    let embedder_errors = if d.embedder_errors.is_empty() {
+        r#"<p class="muted">No embedder errors since it started.</p>"#.to_string()
+    } else {
+        let items: String = d
+            .embedder_errors
+            .iter()
+            .map(|(at, k)| format!("<li>{}: {}</li>", ago(&at.to_string()), esc(k)))
+            .collect();
+        format!("<h3>Recent embedder errors (since it started)</h3><ul>{items}</ul>")
+    };
+    let failed_pages = if d.failed_pages.is_empty() {
+        r#"<p class="muted">No pages are failing to embed.</p>"#.to_string()
+    } else {
+        let items: String = d
+            .failed_pages
+            .iter()
+            .take(10)
+            .map(|f| {
+                format!(
+                    "<li>Page {}: {}, {}</li>",
+                    f.page_id,
+                    esc(&f.reason),
+                    ago(&f.at.to_string())
+                )
+            })
+            .collect();
+        format!("<h3>Pages that failed to embed</h3><ul>{items}</ul>")
+    };
     let g = &d.security;
     format!(
         r#"<h1>Statistics</h1>
 <p class="lede">Operational numbers only. Search counters cover the last 24 hours, count successful calls only (errors are not recorded), are kept in memory and reset on restart; no query text is stored.</p>
 <h2>Index</h2>
 <table class="kv"><tbody>
-{}{}{}{}{}{}</tbody></table>
+{}{}{}{}{}{}{}</tbody></table>
+{failed_pages}
 <h2>Search (last 24 h, successful calls only)</h2>
 <table class="kv"><tbody>
 {}{}{}{}{}{}{}</tbody></table>
 <h2>Embedder</h2>
 <table class="kv"><tbody>{emb}</tbody></table>
 {errors}
+{embedder_errors}
 <h2>Security</h2>
 <table class="kv"><tbody>
-{}{}{}</tbody></table>
-<p class="help">Counts of the login throttle (per IP bucket, since start). Addresses are not listed. A last-admin-login time is not recorded.</p>"#,
+{}{}{}{}</tbody></table>
+<p class="help">Failed logins are a rolling 24 h count, kept in memory (reset on restart). Throttle figures are a current snapshot per IP bucket. Addresses are not listed. Last admin sign-in is the last admin settings session opened (time only, stored in the database).</p>"#,
         kv("Indexed pages", &d.pages.to_string()),
         kv("Chunks", &d.chunks.to_string()),
         kv("Last full walk", &when(&d.last_full_walk)),
@@ -225,6 +271,7 @@ pub fn render_body(d: &Data) -> String {
             &format!("{} pending, {} running", d.queue_pending, d.queue_running)
         ),
         kv("Failed jobs awaiting retry", &d.failed_jobs.to_string()),
+        kv("Pages failing to embed", &d.failed_pages.len().to_string()),
         kv("Calls: standard", &s.calls[0].to_string()),
         kv("Calls: rerank", &s.calls[1].to_string()),
         kv("Calls: precision", &s.calls[2].to_string()),
@@ -232,7 +279,8 @@ pub fn render_body(d: &Data) -> String {
         kv("Latency p50", &ms(s.p50_ms)),
         kv("Latency p95", &ms(s.p95_ms)),
         kv("Total calls", &s.total.to_string()),
-        kv("Failed logins since start", &g.failures_total.to_string()),
+        kv("Failed logins (last 24 h)", &g.failures_24h.to_string()),
+        kv("Last admin sign-in", &when(&d.last_admin_login)),
         kv("IP buckets currently throttled", &g.blocked.to_string()),
         kv("IP buckets with recent failures", &g.failing.to_string()),
     )
@@ -276,7 +324,19 @@ pub async fn handle_stats(State(state): State<AppState>, headers: HeaderMap) -> 
         .take(3)
         .map(|e| e.chars().take(200).collect())
         .collect();
-    let embedder = sem.embedder_health().await.map(|h| {
+    let health = sem.embedder_health().await;
+    let embedder_errors = health
+        .as_ref()
+        .and_then(|h| h.get("recent_errors")?.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    Some((e.get("at")?.as_i64()?, e.get("kind")?.as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let embedder = health.map(|h| {
         let s = |p: &str| h.get(p).and_then(|v| v.as_str()).unwrap_or("-").to_string();
         let i = |p: &str| h.get(p).and_then(|v| v.as_i64()).unwrap_or(0);
         EmbedderInfo {
@@ -299,8 +359,14 @@ pub async fn handle_stats(State(state): State<AppState>, headers: HeaderMap) -> 
         queue_pending: count("pending"),
         queue_running: count("running"),
         failed_jobs,
+        failed_pages: meta(embed_failures::META_KEY)
+            .await
+            .map(|s| embed_failures::parse(&s))
+            .unwrap_or_default(),
+        last_admin_login: meta(ADMIN_LOGIN_KEY).await,
         embedder,
         recent_errors,
+        embedder_errors,
         search: global().snapshot(now_secs()),
         security: state.authorize_guard.stats(std::time::Instant::now()),
     };
@@ -373,6 +439,13 @@ mod tests {
             queue_pending: 1,
             queue_running: 2,
             failed_jobs: 3,
+            failed_pages: vec![FailedPage {
+                page_id: 38,
+                at: 1,
+                reason: "<b>payload".into(),
+            }],
+            last_admin_login: Some("1".into()),
+            embedder_errors: vec![(1, "<i>timeout".into())],
             embedder: Some(EmbedderInfo {
                 provider: "<script>".into(),
                 model: "m".into(),
@@ -399,6 +472,17 @@ mod tests {
         assert!(h.contains(r#"href="/stats" aria-current="page""#));
         assert!(h.contains("&lt;script&gt;") && h.contains("&lt;img src=x"));
         assert!(h.contains("Batch size in effect"));
+        assert!(h.contains("Page 38: &lt;b&gt;payload"));
+        assert!(h.contains("&lt;i&gt;timeout"));
+        assert!(h.contains("Pages failing to embed</th><td class=\"num\">1<"));
+        assert!(h.contains("Last admin sign-in") && h.contains("Failed logins (last 24 h)"));
+        let mut d = data();
+        d.last_admin_login = None;
+        d.failed_pages.clear();
+        d.embedder_errors.clear();
+        let h = render_body(&d);
+        assert!(h.contains("Last admin sign-in</th><td class=\"num\">never"));
+        assert!(h.contains("No pages are failing") && h.contains("No embedder errors"));
         // The worker has not reported a batch size (0 or absent): show "-", not 0.
         let mut d = data();
         d.embedder.as_mut().unwrap().batch_size = 0;
@@ -406,6 +490,36 @@ mod tests {
         let mut d = data();
         d.embedder = None;
         assert!(render_body(&d).contains("unreachable"));
+    }
+
+    #[tokio::test]
+    async fn admin_login_and_failed_pages_round_trip_on_sqlite() {
+        let p = std::env::temp_dir().join(format!("bsmcp-stats-{}.db", uuid::Uuid::new_v4()));
+        let db = bsmcp_db_sqlite::SqliteDb::open(&p, "test-encryption-key-thirty-two-chars-long");
+        assert_eq!(db.get_index_meta(ADMIN_LOGIN_KEY).await.unwrap(), None);
+        record_admin_login(&db).await;
+        let t: i64 = db
+            .get_index_meta(ADMIN_LOGIN_KEY)
+            .await
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(t > 1_700_000_000);
+        let list = embed_failures::apply(vec![], &[], &[(7, "OpenAI 413 sk-SECRET".into())], t);
+        db.set_index_meta(
+            embed_failures::META_KEY,
+            &serde_json::to_string(&list).unwrap(),
+        )
+        .await
+        .unwrap();
+        let raw = db
+            .get_index_meta(embed_failures::META_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!raw.contains("SECRET"), "raw error text is never stored");
+        assert_eq!(embed_failures::parse(&raw)[0].reason, "payload too large");
     }
 
     #[tokio::test]

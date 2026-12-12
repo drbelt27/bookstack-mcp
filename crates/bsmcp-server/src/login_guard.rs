@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -303,13 +303,15 @@ impl Entry {
 pub struct LoginGuard {
     max_per_window: u32,
     map: Mutex<HashMap<IpAddr, Entry>>,
-    failures_total: AtomicU64,
+    /// Rejected credentials per wall-clock hour, last 24 h (hour, count). Numbers only.
+    fail_hours: Mutex<[(i64, u64); 24]>,
 }
 
 /// Counts only (no addresses) for the Statistics page.
 #[derive(Default, Debug, PartialEq)]
 pub struct GuardStats {
-    pub failures_total: u64,
+    /// Rejected credentials in the last 24 hours (rolling, resets on restart).
+    pub failures_24h: u64,
     pub blocked: usize,
     pub failing: usize,
 }
@@ -319,20 +321,39 @@ impl LoginGuard {
         Self {
             max_per_window,
             map: Mutex::new(HashMap::new()),
-            failures_total: AtomicU64::new(0),
+            fail_hours: Mutex::new([(0, 0); 24]),
         }
     }
 
     pub fn stats(&self, now: Instant) -> GuardStats {
         let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         GuardStats {
-            failures_total: self.failures_total.load(Ordering::Relaxed),
+            failures_24h: self.failures_24h(crate::stats::now_secs()),
             blocked: map
                 .values()
                 .filter(|e| e.blocked_until.is_some_and(|u| u > now))
                 .count(),
             failing: map.values().filter(|e| e.fails > 0).count(),
         }
+    }
+
+    fn note_failure(&self, secs: i64) {
+        let h = secs.div_euclid(3600);
+        let mut g = self.fail_hours.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut g[h.rem_euclid(24) as usize];
+        if slot.0 != h {
+            *slot = (h, 0);
+        }
+        slot.1 += 1;
+    }
+
+    fn failures_24h(&self, secs: i64) -> u64 {
+        let h = secs.div_euclid(3600);
+        let g = self.fail_hours.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter()
+            .filter(|(t, _)| *t > h - 24 && *t <= h)
+            .map(|(_, n)| n)
+            .sum()
     }
 
     /// Count an attempt. `Err(retry_after)` when blocked or over the window limit.
@@ -378,7 +399,7 @@ impl LoginGuard {
     /// Record a rejected credential. Returns the new block length if this
     /// failure started/extended a block.
     pub fn record_failure(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
-        self.failures_total.fetch_add(1, Ordering::Relaxed);
+        self.note_failure(crate::stats::now_secs());
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let e = map.get_mut(&bucket(ip))?;
         e.decay(now);
@@ -721,6 +742,20 @@ mod tests {
     }
 
     #[test]
+    fn failures_are_a_rolling_24h_window() {
+        let g = LoginGuard::new(100);
+        let t = 1_000_000 * 3600;
+        g.note_failure(t);
+        g.note_failure(t + 3600);
+        assert_eq!(g.failures_24h(t + 3600), 2);
+        assert_eq!(g.failures_24h(t + 24 * 3600), 1, "first hour aged out");
+        assert_eq!(g.failures_24h(t + 25 * 3600), 0);
+        // Same slot, new day: replaced, not added to.
+        g.note_failure(t + 24 * 3600);
+        assert_eq!(g.failures_24h(t + 24 * 3600), 2);
+    }
+
+    #[test]
     fn stats_count_failures_and_blocked_buckets_without_addresses() {
         let g = LoginGuard::new(100);
         let now = Instant::now();
@@ -733,7 +768,7 @@ mod tests {
         g.record_failure(ip("203.0.113.10"), now);
         let s = g.stats(now);
         assert_eq!(
-            (s.failures_total, s.blocked, s.failing),
+            (s.failures_24h, s.blocked, s.failing),
             (u64::from(FAIL_THRESHOLD) + 1, 1, 2)
         );
         assert_eq!(g.stats(now + BACKOFF_CAP).blocked, 0);

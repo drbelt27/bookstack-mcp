@@ -380,6 +380,8 @@ async fn build_shelf_lookup(client: &dyn Backend) -> HashMap<i64, String> {
 pub struct PipelineResult {
     pub succeeded: usize,
     pub failed_pages: Vec<(i64, String)>,
+    /// Ids that embedded cleanly (clears them from the failed-page record).
+    pub succeeded_pages: Vec<i64>,
     /// True if the pipeline aborted early due to too many consecutive failures.
     pub aborted: bool,
 }
@@ -430,6 +432,7 @@ pub async fn run_pipeline(
                 // including the final and cancelled-part-way stamps.
                 return Ok(PipelineResult {
                     succeeded: outcome.processed,
+                    succeeded_pages: Vec::new(),
                     failed_pages: Vec::new(),
                     aborted: outcome.aborted,
                 });
@@ -522,7 +525,7 @@ pub async fn run_pipeline(
     let force = true;
 
     let mut failed_pages: Vec<(i64, String)> = Vec::new();
-    let mut succeeded = 0usize;
+    let mut succeeded_pages: Vec<i64> = Vec::new();
     let mut consecutive_failures = 0usize;
     let mut aborted = false;
 
@@ -551,7 +554,7 @@ pub async fn run_pipeline(
         .await
         {
             Ok(outcome) => {
-                succeeded += 1;
+                succeeded_pages.push(*page_id);
                 consecutive_failures = 0;
                 // One line per page at INFO — this is the progress readout
                 // for a running job. `page`/`total_pages` make it obvious
@@ -570,6 +573,8 @@ pub async fn run_pipeline(
             }
             Err(e) => {
                 tracing::error!(page_id = *page_id, error = %e, "pipeline_page_embed_failed");
+                bsmcp_common::embed_failures::recent()
+                    .push(bsmcp_common::embed_failures::now_secs(), &e);
                 failed_pages.push((*page_id, e));
                 consecutive_failures += 1;
 
@@ -609,7 +614,8 @@ pub async fn run_pipeline(
     }
 
     Ok(PipelineResult {
-        succeeded,
+        succeeded: succeeded_pages.len(),
+        succeeded_pages,
         failed_pages,
         aborted,
     })

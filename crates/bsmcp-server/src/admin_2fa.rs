@@ -668,6 +668,7 @@ pub async fn handle_verify(
 }
 
 async fn session_redirect(state: &AppState, p: &Pending) -> Response {
+    crate::stats::record_admin_login(state.index_db.as_ref()).await;
     let sid = crate::settings_ui::issue_settings_session(
         &state.settings_sessions,
         &p.token_id,
@@ -757,6 +758,7 @@ pub async fn handle_enrol_confirm(
     let Some(p) = state.pending_2fa.take(&form.pending) else {
         return expired(feat);
     };
+    crate::stats::record_admin_login(state.index_db.as_ref()).await;
     let sid = crate::settings_ui::issue_settings_session(
         &state.settings_sessions,
         &p.token_id,
