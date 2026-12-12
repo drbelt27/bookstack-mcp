@@ -298,7 +298,7 @@ async fn main() {
     }
 
     match role {
-        Role::Embedder => run_embedder(db, semantic_db, role).await,
+        Role::Embedder => run_embedder(db, index_db, semantic_db, role).await,
         Role::Worker => run_worker(db, index_db, semantic_db).await,
         Role::Both => {
             // Spawn the worker side as a tokio task and run the embedder
@@ -311,7 +311,7 @@ async fn main() {
             let worker_handle = tokio::spawn(async move {
                 run_worker(worker_db, worker_index_db, worker_semantic_db).await;
             });
-            run_embedder(db, semantic_db, role).await;
+            run_embedder(db, index_db, semantic_db, role).await;
             if let Err(e) = worker_handle.await {
                 tracing::error!(error = %e, "worker_task_exited_unexpectedly");
                 std::process::exit(1);
@@ -410,7 +410,12 @@ async fn run_worker(
 /// listener on `/embed` + `/rerank` + `/health`, plus the embed job
 /// queue worker. This is the v0.12.x main-body, refactored only to
 /// accept the pre-opened `db` and the `role` so `/health` can surface it.
-async fn run_embedder(settings_db: Arc<dyn DbBackend>, db: Arc<dyn SemanticDb>, role: Role) {
+async fn run_embedder(
+    settings_db: Arc<dyn DbBackend>,
+    index_db: Arc<dyn IndexDb>,
+    db: Arc<dyn SemanticDb>,
+    role: Role,
+) {
     // Initialize semantic tables
     db.init_semantic_tables()
         .await
@@ -516,7 +521,16 @@ async fn run_embedder(settings_db: Arc<dyn DbBackend>, db: Arc<dyn SemanticDb>, 
             loaded.dims,
         );
         let _ = load_state.loaded.set(loaded);
-        job_queue_worker(db, settings_db, embedder, worker_id, model_name, dims).await;
+        job_queue_worker(
+            db,
+            index_db,
+            settings_db,
+            embedder,
+            worker_id,
+            model_name,
+            dims,
+        )
+        .await;
     });
 
     axum::serve(listener, app).await.unwrap();
@@ -723,11 +737,34 @@ async fn handle_embed(
             "default_threshold": loaded.embedder.default_threshold(),
         }))
         .into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("Embedding failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            bsmcp_common::embed_failures::recent()
+                .push(bsmcp_common::embed_failures::now_secs(), &e.to_string());
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("Embedding failed: {e}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Persist which pages failed to embed (ids + fixed-vocabulary reason only).
+/// Best effort: a failed write must not fail the job.
+async fn record_failed_pages(index_db: &Arc<dyn IndexDb>, pr: &pipeline::PipelineResult) {
+    use bsmcp_common::embed_failures as ef;
+    if pr.failed_pages.is_empty() && pr.succeeded_pages.is_empty() {
+        return;
+    }
+    let prev = match index_db.get_index_meta(ef::META_KEY).await {
+        Ok(v) => v.map(|s| ef::parse(&s)).unwrap_or_default(),
+        Err(_) => return,
+    };
+    let next = ef::apply(prev, &pr.succeeded_pages, &pr.failed_pages, ef::now_secs());
+    if let Ok(json) = serde_json::to_string(&next) {
+        if let Err(e) = index_db.set_index_meta(ef::META_KEY, &json).await {
+            tracing::warn!(error = %e, "embedder_failed_pages_record_failed");
+        }
     }
 }
 
@@ -749,6 +786,11 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "dimensions": loaded.map(|l| l.embedder.dims()),
         "batch_size": BATCH_SIZE_IN_EFFECT.load(std::sync::atomic::Ordering::Relaxed),
         "load": state.status.to_json(),
+        "recent_errors": bsmcp_common::embed_failures::recent()
+            .snapshot()
+            .iter()
+            .map(|(at, kind)| json!({"at": at, "kind": kind}))
+            .collect::<Vec<_>>(),
         "reranker": reranker,
         "stats": stats.map(|s| json!({
             "total_pages": s.total_pages,
@@ -975,6 +1017,7 @@ async fn effective_job_tuning(
 /// Background job queue worker. Polls for pending embed jobs and processes them.
 async fn job_queue_worker(
     db: Arc<dyn SemanticDb>,
+    index_db: Arc<dyn IndexDb>,
     settings_db: Arc<dyn DbBackend>,
     embedder: Arc<dyn Embedder>,
     worker_id: String,
@@ -1137,6 +1180,7 @@ async fn job_queue_worker(
                 match result {
                     Ok(pr) => {
                         let failed_count = pr.failed_pages.len();
+                        record_failed_pages(&index_db, &pr).await;
 
                         if failed_count >= failure_threshold || pr.aborted {
                             // Systemic failure — mark job as failed, don't auto-requeue

@@ -471,6 +471,9 @@ pub async fn handle_authorize_submit(
         {
             return step;
         }
+        if matches!(bs_client.is_admin().await, Ok(true)) {
+            crate::stats::record_admin_login(state.index_db.as_ref()).await;
+        }
         let session_id = crate::settings_ui::issue_settings_session(
             &state.settings_sessions,
             &form.token_id,
