@@ -1160,6 +1160,25 @@ mod gate_tests {
     }
 
     #[tokio::test]
+    async fn cookie_only_pages_never_offer_bearer_and_say_unavailable_when_settings_off() {
+        let (base, _) = serve_admin(login_guard::NetConfig::default()).await;
+        for path in ["/stats", "/webhooks"] {
+            let r = send(reqwest::Method::GET, &base, path, None, None).await;
+            assert_eq!(r.status, 401, "{path}");
+            assert!(r.body.contains(r#"href="/settings""#), "{path}");
+            assert!(!r.body.contains("Send a Bearer"), "{path}: {}", r.body);
+        }
+        let off = login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap();
+        let (base, _) = serve_admin(off).await;
+        for path in ["/stats", "/webhooks"] {
+            let r = send(reqwest::Method::GET, &base, path, None, None).await;
+            assert_eq!(r.status, 401, "{path}");
+            assert!(r.body.contains("unavailable"), "{path}: {}", r.body);
+            assert!(!r.body.contains(r#"href="/settings""#), "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn stats_page_is_admin_only() {
         let (base, cookie) = serve_admin(login_guard::NetConfig::default()).await;
         let r = send(reqwest::Method::GET, &base, "/stats", None, None).await;

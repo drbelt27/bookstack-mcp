@@ -170,6 +170,18 @@ pub fn unauthorized(feat: Features) -> Response {
     )
 }
 
+/// 401 for the cookie-only pages (`/stats`, `/webhooks`): a Bearer token does
+/// not work there, so never suggest one. With settings disabled no cookie can
+/// be issued, so say the page is unavailable instead of offering a sign-in.
+pub fn unauthorized_session(feat: Features) -> Response {
+    let msg = if feat.settings {
+        r#"<p>Sign in via <a href="/settings">/settings</a> as an admin to open this page. A Bearer token is not accepted here.</p>"#
+    } else {
+        "<p>This page needs an admin settings session, and the settings UI is disabled on this server (BSMCP_SETTINGS_ENABLED=false), so it is unavailable.</p>"
+    };
+    notice(StatusCode::UNAUTHORIZED, feat, "Unauthorized", msg)
+}
+
 pub fn forbidden(feat: Features) -> Response {
     notice(
         StatusCode::FORBIDDEN,

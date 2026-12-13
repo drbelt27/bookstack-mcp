@@ -96,7 +96,7 @@ Counts are per UTC day (7 days), kept as `webhook_accepted_day_<n>` keys. Reject
 Which credential each admin page accepts:
 
 - `/settings`: settings-cookie session only (2FA applies).
-- `/stats` and `/webhooks` (and `POST /webhooks/test`): settings-cookie session only from 0.17.0. Before 0.17.0 a Bearer API token alone also worked, so with 2FA on the token alone could read them.
+- `/stats` and `/webhooks` (and `POST /webhooks/test`): settings-cookie session only from 0.17.0. Before 0.17.0 a Bearer API token alone also worked, so with 2FA on the token alone could read them. With `BSMCP_SETTINGS_ENABLED=false` no settings session can be issued, so `/stats` and `/webhooks` are unavailable (401); there is no Bearer fallback.
 - `/status` and the job-cancel routes (`/jobs/{embed,index}/:id/cancel`): a Bearer API token alone is still accepted (documented limit, kept for scripted callers); `POST /status/checks` needs the cookie session.
 
 ## Backup and restore

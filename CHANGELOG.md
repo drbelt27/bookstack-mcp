@@ -14,7 +14,7 @@ Admin hardening and dashboard. Existing installations need no configuration chan
 - Add the admin dashboard shell with navigation, strict CSP and one stylesheet (PR [#52](https://github.com/drbelt27/bookstack-mcp/pull/52)), an admin Statistics page, `/stats` (PRs [#55](https://github.com/drbelt27/bookstack-mcp/pull/55), [#58](https://github.com/drbelt27/bookstack-mcp/pull/58)), and a webhook health page with self-test and proxy setup snippets, `/webhooks` (PR [#53](https://github.com/drbelt27/bookstack-mcp/pull/53)).
 - Manage embedder batch size, delay, API URL and API key from `/settings` (PR [#57](https://github.com/drbelt27/bookstack-mcp/pull/57)).
 - Show a notice in the admin pages when a newer GitHub release exists. This makes one anonymous `GET` to `api.github.com` every 6 hours; `BSMCP_UPDATE_CHECK=false` disables it (PR [#56](https://github.com/drbelt27/bookstack-mcp/pull/56)).
-- Security: `/stats` and `/webhooks` require the settings-cookie session; a Bearer API token alone is refused.
+- Security: `/stats` and `/webhooks` require the settings-cookie session; a Bearer API token alone is refused. With `BSMCP_SETTINGS_ENABLED=false` no settings session can be issued, so these two pages become unavailable (they used to work with a Bearer token); this is intentional.
 - The compose files now forward the new variables (`BSMCP_ADMIN_2FA`, `BSMCP_TRUSTED_PROXIES`, `BSMCP_SETTINGS_ENABLED`, `BSMCP_SETTINGS_ALLOWED_IPS`, `BSMCP_UPDATE_CHECK`, `BSMCP_ALLOWED_ORIGINS`, `BSMCP_MAX_SESSIONS_PER_TOKEN`, `BSMCP_STRUCTURE_CACHE_TTL_SECS`, `BSMCP_INDEX_DELETION_SWEEP_SECONDS`). Docs: proxy and allowlist guidance, access token default (30 days), backup and restore wording, what the SQLite to PostgreSQL migration does not copy.
 
 Known limits:

@@ -351,9 +351,8 @@ pub fn render_body(s: &Snapshot, public_url: Option<&str>, last_test: Option<&st
 
 async fn gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let feat = Features::of(state);
-    let verdict = crate::status_system::session_admin(state, headers).await;
-    if verdict.is_none() {
-        return Some(admin_ui::unauthorized(feat));
+    if !settings_ui::has_valid_session(headers, &state.settings_sessions).await {
+        return Some(admin_ui::unauthorized_session(feat));
     }
     if !feat.webhooks {
         return Some(notice(
@@ -363,7 +362,7 @@ async fn gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
             "<p>Webhooks apply to the BookStack backend with semantic search enabled.</p>",
         ));
     }
-    if verdict != Some(true) {
+    if crate::status_system::session_admin(state, headers).await != Some(true) {
         return Some(admin_ui::forbidden(feat));
     }
     None

@@ -16,7 +16,7 @@ use axum::response::Response;
 use bsmcp_common::db::IndexDb;
 use bsmcp_common::embed_failures::{self, FailedPage};
 
-use crate::admin_ui::{esc, forbidden, page, respond, unauthorized, Features};
+use crate::admin_ui::{esc, forbidden, page, respond, Features};
 use crate::login_guard::GuardStats;
 use crate::sse::AppState;
 use crate::status_system::{ago, session_admin};
@@ -292,7 +292,7 @@ pub fn render_body(d: &Data) -> String {
 pub async fn handle_stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let feat = Features::of(&state);
     match session_admin(&state, &headers).await {
-        None => return unauthorized(feat),
+        None => return crate::admin_ui::unauthorized_session(feat),
         Some(false) => return forbidden(feat),
         Some(true) => {}
     }
