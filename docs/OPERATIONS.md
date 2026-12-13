@@ -89,9 +89,19 @@ Counts are per UTC day (7 days), kept as `webhook_accepted_day_<n>` keys. Reject
 - BookStack does not retry a failed webhook. An event lost while the MCP is down is lost; the periodic delta walk (`BSMCP_INDEX_DELTA_INTERVAL_SECONDS`) catches modified pages and, since the deletion sweep, deleted pages (hourly). Chapter/book/shelf deletions and permission changes still rely on webhooks or the next full walk.
 - Where you cannot put a proxy in front of the MCP, leave the webhook disabled and rely on the periodic walks. Do not send unauthenticated requests or put the secret in the query string (it is still accepted but deprecated, and it leaks into logs).
 
+## Admin pages behind a reverse proxy
+
+> **Behind a reverse proxy, set `BSMCP_TRUSTED_PROXIES`.** Without it the client IP is the proxy's address, so `BSMCP_SETTINGS_ALLOWED_IPS` and the per-IP login limit see every client as the same address: an allowlist entry for the proxy admits everyone who can reach it, and one failing client can throttle all logins. Set it to the proxy's address, or for a proxy in another container the Docker gateway/network range: check with `docker network inspect <network> --format '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}'`. Only list addresses that untrusted clients cannot reach directly.
+
+Which credential each admin page accepts:
+
+- `/settings`: settings-cookie session only (2FA applies).
+- `/stats` and `/webhooks` (and `POST /webhooks/test`): settings-cookie session only from 0.17.0. Before 0.17.0 a Bearer API token alone also worked, so with 2FA on the token alone could read them.
+- `/status` and the job-cancel routes (`/jobs/{embed,index}/:id/cancel`): a Bearer API token alone is still accepted (documented limit, kept for scripted callers); `POST /status/checks` needs the cookie session.
+
 ## Backup and restore
 
-SQLite deployments: the server writes a consistent snapshot every `BSMCP_BACKUP_INTERVAL` hours (set it; it is off by default) to `BSMCP_BACKUP_PATH` (`/data/backups`, inside the `bsmcp-data` volume) as `bookstack-mcp-backup-YYYYMMDDTHHMMSS.db`. `/status` shows the age of the newest one. `scripts/update.sh` also takes a backup before touching anything.
+SQLite deployments: the server writes a consistent snapshot every `BSMCP_BACKUP_INTERVAL` hours to `BSMCP_BACKUP_PATH` (`/data/backups`, inside the `bsmcp-data` volume) as `bookstack-mcp-backup-YYYYMMDDTHHMMSS.db`. The binary's default is off, but `docker/docker-compose.sqlite.yml` sets `BSMCP_BACKUP_INTERVAL` to `24` when you leave it unset (so the shipped SQLite stack backs up daily; set `0` to disable). `docker/docker-compose.yml` (PostgreSQL) leaves it empty, which is off. `/status` shows the age of the newest one. `scripts/update.sh` also takes a backup before touching anything.
 
 PostgreSQL deployments: the server does **not** back up (the call is a no-op). Dump externally:
 
@@ -101,7 +111,7 @@ docker compose -f docker/docker-compose.yml exec -T bsmcp-postgres pg_dump -U bs
 
 Copy backups off the host: a backup in the same volume does not survive losing the disk. The model cache (`bsmcp-models`) needs no backup, it is downloaded again.
 
-**Restore (SQLite).** This replaces the live database, so stop the services that use it first; OAuth sessions and settings go back to the backup's state.
+**Restore (SQLite).** This replaces the live database, so stop the services that use it first; OAuth sessions and settings go back to the backup's state. The restored database only works with the **same `BSMCP_ENCRYPTION_KEY`** that wrote it: stored API tokens, the TOTP secret and the embedder API key are encrypted under it, and with another key they cannot be decrypted (users must log in again, 2FA must be enrolled again). The same applies to a PostgreSQL restore. Keep the key backed up separately from the database.
 
 ```bash
 cd /opt/bookstack-mcp

@@ -98,6 +98,16 @@ pub(crate) async fn caller_credentials(
     settings_ui::resolve_session(headers, &state.settings_sessions).await
 }
 
+/// Settings-cookie session only (a Bearer token alone never passes, so the 2FA
+/// login gate cannot be bypassed with the API token). The admin check runs on
+/// the cookie's identity: the Authorization header is dropped first.
+pub(crate) async fn session_admin(state: &AppState, headers: &HeaderMap) -> Option<bool> {
+    settings_ui::resolve_session(headers, &state.settings_sessions).await?;
+    let mut h = headers.clone();
+    h.remove(axum::http::header::AUTHORIZATION);
+    Some(is_admin(state, &h).await)
+}
+
 /// Admin verdict, cached per token so an auto-refreshing page does not
 /// spend the token's API budget on `is_admin` every 5 seconds.
 pub(crate) async fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {

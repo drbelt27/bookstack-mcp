@@ -6,6 +6,19 @@
 
 All schema migrations are automatic on startup (CREATE TABLE IF NOT EXISTS, ALTER TABLE for new columns). No manual SQL is needed.
 
+### From v0.16.x to v0.17.0
+
+Admin hardening and dashboard release. No manual steps are required; the schema changes are applied automatically at startup.
+
+- **New environment variables (all optional, all forwarded by the shipped compose files with the defaults shown):** `BSMCP_ADMIN_2FA` (`off`), `BSMCP_TRUSTED_PROXIES` (unset), `BSMCP_SETTINGS_ENABLED` (`true`), `BSMCP_SETTINGS_ALLOWED_IPS` (unset), `BSMCP_UPDATE_CHECK` (`true`), plus the already-existing `BSMCP_ALLOWED_ORIGINS`, `BSMCP_MAX_SESSIONS_PER_TOKEN` (`5`), `BSMCP_STRUCTURE_CACHE_TTL_SECS` (`60`) and, on the worker, `BSMCP_INDEX_DELETION_SWEEP_SECONDS` (`3600`) which older compose files did not pass through. Older compose files silently drop these: copy the lines from the current `docker/*.yml`. Blank values count as unset.
+- **2FA is off by default.** Behaviour is unchanged until you set `BSMCP_ADMIN_2FA=optional|required`; read the first-enrolment window in [Admin two-factor](CONFIGURATION.md#admin-two-factor-totp) before enabling it.
+- **Behind a reverse proxy, set `BSMCP_TRUSTED_PROXIES`** (the proxy or Docker gateway address) so the per-IP login limit and `BSMCP_SETTINGS_ALLOWED_IPS` see real client addresses.
+- **The update check is on by default:** the server makes one anonymous outbound `GET` to `api.github.com` every 6 hours to show a "newer release" banner in the admin pages. Set `BSMCP_UPDATE_CHECK=false` to disable it (air-gapped or egress-restricted installs).
+- **`/stats` and `/webhooks` now need the settings-cookie session** (sign in through `/settings`); a Bearer token alone gets 401. `/status` and the job-cancel routes still accept a Bearer token alone.
+- **Database changes are additive:** new tables `admin_totp` and `admin_totp_recovery`, new nullable `global_settings` columns `embed_settings_json` and `embed_api_key_enc`. Nothing is dropped or rewritten.
+- **Embedder settings in the admin UI:** batch size and delay apply before the next job; the API URL and key are read only at embedder start, so restart the embedder after changing them.
+- **Rollback to 0.16.x:** an older binary ignores the new columns and tables, so it starts on the upgraded database. The 2FA tables stay behind unused (and 2FA is not enforced by the old binary); embedder overrides saved in the UI are ignored and env values apply again. Restore the pre-upgrade backup only if you need the database exactly as it was.
+
 ### From v0.13.x to v0.14.0
 
 - **New `BSMCP_BACKEND` selector (issue #156).** Default `bookstack`, behaviour unchanged. `libstack` points the server, embedder and worker at a LibStack instance via `BSMCP_LIBSTACK_URL` / `BSMCP_LIBSTACK_PUBLIC_URL` — see [LibStack backend](CONFIGURATION.md#libstack-backend).
@@ -407,6 +420,37 @@ docker exec bsmcp-server bsmcp-server migrate \
 ```
 
 Migration copies encrypted tokens as-is (portable when `BSMCP_ENCRYPTION_KEY` matches), converts embeddings from BLOB to pgvector format, and fixes PostgreSQL sequences.
+
+**What the SQLite to PostgreSQL migration does not copy.** The migrator (`crates/bsmcp-server/src/migrate.rs`) copies only `access_tokens`, `pages`, `chunks`, `relationships` and `embed_jobs`. These are **not** migrated and start empty in PostgreSQL:
+
+| Not migrated | Consequence |
+| --- | --- |
+| `refresh_tokens` | Every OAuth client must log in again once its access token expires. |
+| `global_settings` (kb scopes, cascade multipliers, embedder overrides and the encrypted embedder API key) | `/settings` reverts to the defaults and environment values; re-enter them. |
+| `admin_totp`, `admin_totp_recovery` | 2FA enrolment and recovery codes are lost; the first-enrolment window reopens for every admin (see [Admin two-factor](CONFIGURATION.md#admin-two-factor-totp)). Enrol again straight away. |
+| `index_jobs`, `index_meta` | Index job history, last walk times and webhook health counters reset; the worker rebuilds them on its next walk. |
+
+Copied encrypted tokens only work with the same `BSMCP_ENCRYPTION_KEY`.
+
+**Shipped PostgreSQL compose has no `/data` volume (steps not tested).** `docker/docker-compose.yml` mounts nothing at `/data` in `bsmcp-server`, so auto-migration cannot see the old SQLite file. To use it, mount the old SQLite volume at `/data` for the first start:
+
+1. Stop the SQLite stack without removing volumes: `docker compose -f docker/docker-compose.sqlite.yml stop`. Find the volume name with `docker volume ls | grep bsmcp-data`.
+2. Create `migrate.override.yml` next to the compose file:
+   ```yaml
+   services:
+     bsmcp-server:
+       volumes:
+         - old-sqlite:/data
+   volumes:
+     old-sqlite:
+       external: true
+       name: <exact volume name from step 1>
+   ```
+3. Set `BSMCP_DB_BACKEND=postgres` and the same `BSMCP_ENCRYPTION_KEY`, then `docker compose -f docker/docker-compose.yml -f migrate.override.yml up -d`. The server's `BSMCP_DB_PATH` default is `/data/bookstack-mcp.db`.
+4. Check `docker compose logs bsmcp-server` for `auto_migration_renamed`. If you see `auto_migration_failed` the server continues with an empty database and leaves the SQLite file in place: fix the cause and restart.
+5. After success remove the override and run `docker compose up -d` again. The SQLite file is renamed to `bookstack-mcp.db.migrated` in the old volume; keep it as a backup.
+
+These steps are written from the code and compose files and have not been run end to end. Try them on a copy first.
 
 ### From v0.1.x to v0.4.0
 

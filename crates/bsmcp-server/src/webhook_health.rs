@@ -16,7 +16,7 @@ use bsmcp_common::db::IndexDb;
 
 use crate::admin_ui::{esc, notice, page, redirect, respond, Features};
 use crate::sse::AppState;
-use crate::status_system::{caller_credentials, is_admin};
+
 use crate::{admin_ui, settings_ui};
 
 /// No accepted webhook for this long (but some in the past) means "stale".
@@ -351,7 +351,8 @@ pub fn render_body(s: &Snapshot, public_url: Option<&str>, last_test: Option<&st
 
 async fn gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let feat = Features::of(state);
-    if caller_credentials(state, headers).await.is_none() {
+    let verdict = crate::status_system::session_admin(state, headers).await;
+    if verdict.is_none() {
         return Some(admin_ui::unauthorized(feat));
     }
     if !feat.webhooks {
@@ -362,7 +363,7 @@ async fn gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
             "<p>Webhooks apply to the BookStack backend with semantic search enabled.</p>",
         ));
     }
-    if !is_admin(state, headers).await {
+    if verdict != Some(true) {
         return Some(admin_ui::forbidden(feat));
     }
     None
@@ -900,6 +901,24 @@ mod tests {
         assert!(body.contains("https://127.0.0.1:1/webhooks/bookstack"));
         assert!(!body.contains(SECRET));
         assert!(e.db.list_index_jobs(50).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_and_webhooks_refuse_bearer_alone_even_for_admin() {
+        let e = env(BackendKind::BookStack, true, "tok-bear", vec![]).await;
+        let c = reqwest::Client::new();
+        for path in ["/webhooks", "/stats"] {
+            let url = format!("{}{path}", e.base);
+            let r = c
+                .get(&url)
+                .header("authorization", "Bearer id:secret")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 401, "{path} bearer only");
+            let (st, _) = req(reqwest::Method::GET, url, Some(&e.cookie), None).await;
+            assert_eq!(st, 200, "{path} cookie admin");
+        }
     }
 
     #[tokio::test]

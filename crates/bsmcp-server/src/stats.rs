@@ -19,7 +19,7 @@ use bsmcp_common::embed_failures::{self, FailedPage};
 use crate::admin_ui::{esc, forbidden, page, respond, unauthorized, Features};
 use crate::login_guard::GuardStats;
 use crate::sse::AppState;
-use crate::status_system::{ago, caller_credentials, is_admin};
+use crate::status_system::{ago, session_admin};
 
 const HOURS: usize = 24;
 const HOUR_SECS: i64 = 3600;
@@ -288,14 +288,13 @@ pub fn render_body(d: &Data) -> String {
 
 // --- Handler ---
 
-/// `GET /stats`: admin only; Bearer or settings cookie (same gate as `/status`).
+/// `GET /stats`: admin only, settings-cookie session required (a Bearer token alone is refused).
 pub async fn handle_stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let feat = Features::of(&state);
-    if caller_credentials(&state, &headers).await.is_none() {
-        return unauthorized(feat);
-    }
-    if !is_admin(&state, &headers).await {
-        return forbidden(feat);
+    match session_admin(&state, &headers).await {
+        None => return unauthorized(feat),
+        Some(false) => return forbidden(feat),
+        Some(true) => {}
     }
     let Some(sem) = &state.semantic else {
         return forbidden(feat);

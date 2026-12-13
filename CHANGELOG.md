@@ -4,6 +4,27 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
+## 0.17.0 — 2026-12-13
+
+Admin hardening and dashboard. Existing installations need no configuration change; see [From v0.16.x to v0.17.0](docs/MIGRATION.md#from-v016x-to-v0170).
+
+- Fix `BSMCP_EMBED_BATCH_SIZE` being ignored by the embedder (issue #41, PR [#42](https://github.com/drbelt27/bookstack-mcp/pull/42)) and split paragraphs longer than the chunk limit (issue #43, PR [#43](https://github.com/drbelt27/bookstack-mcp/pull/43)).
+- Harden `/authorize` and `/settings`: per-IP login rate limit with backoff, `BSMCP_TRUSTED_PROXIES`, `BSMCP_SETTINGS_ENABLED`, `BSMCP_SETTINGS_ALLOWED_IPS` and secret-free login audit events (PR [#51](https://github.com/drbelt27/bookstack-mcp/pull/51)). Behind a reverse proxy set `BSMCP_TRUSTED_PROXIES`, otherwise all clients share the proxy address.
+- Add optional TOTP two-factor for the `/settings` login (`BSMCP_ADMIN_2FA=off|optional|required`, default `off`), recovery codes and the offline `bsmcp-server admin-2fa reset` (PR [#54](https://github.com/drbelt27/bookstack-mcp/pull/54)).
+- Add the admin dashboard shell with navigation, strict CSP and one stylesheet (PR [#52](https://github.com/drbelt27/bookstack-mcp/pull/52)), an admin Statistics page, `/stats` (PRs [#55](https://github.com/drbelt27/bookstack-mcp/pull/55), [#58](https://github.com/drbelt27/bookstack-mcp/pull/58)), and a webhook health page with self-test and proxy setup snippets, `/webhooks` (PR [#53](https://github.com/drbelt27/bookstack-mcp/pull/53)).
+- Manage embedder batch size, delay, API URL and API key from `/settings` (PR [#57](https://github.com/drbelt27/bookstack-mcp/pull/57)).
+- Show a notice in the admin pages when a newer GitHub release exists. This makes one anonymous `GET` to `api.github.com` every 6 hours; `BSMCP_UPDATE_CHECK=false` disables it (PR [#56](https://github.com/drbelt27/bookstack-mcp/pull/56)).
+- Security: `/stats` and `/webhooks` require the settings-cookie session; a Bearer API token alone is refused.
+- The compose files now forward the new variables (`BSMCP_ADMIN_2FA`, `BSMCP_TRUSTED_PROXIES`, `BSMCP_SETTINGS_ENABLED`, `BSMCP_SETTINGS_ALLOWED_IPS`, `BSMCP_UPDATE_CHECK`, `BSMCP_ALLOWED_ORIGINS`, `BSMCP_MAX_SESSIONS_PER_TOKEN`, `BSMCP_STRUCTURE_CACHE_TTL_SECS`, `BSMCP_INDEX_DELETION_SWEEP_SECONDS`). Docs: proxy and allowlist guidance, access token default (30 days), backup and restore wording, what the SQLite to PostgreSQL migration does not copy.
+
+Known limits:
+
+- `/status` and the job-cancel routes still accept a Bearer API token alone, so a leaked token can read `/status` and cancel jobs even with 2FA on.
+- In `optional` and `required` mode the first enrolment is protected only by the API token until an admin enrols; there is no offline provisioning command.
+- Embedder API URL and key changed in the UI take effect only after an embedder restart.
+- PostgreSQL support for the new tables is covered by compile checks and integration smoke only; SQLite carries the full test coverage.
+- The SQLite to PostgreSQL migrator does not copy refresh tokens, global settings, 2FA state, index jobs or index metadata.
+
 ## 0.16.1 — 2026-12-01
 
 - Clarify six MCP mutation tool descriptions: effects, return values, when to use related tools, permission-change risks, and LibStack limitations. Tool names, schemas, count and execution are unchanged (PR [#39](https://github.com/drbelt27/bookstack-mcp/pull/39)).
