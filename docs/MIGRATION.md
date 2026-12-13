@@ -4,11 +4,11 @@
 
 ## Upgrading
 
-All schema migrations are automatic on startup (CREATE TABLE IF NOT EXISTS, ALTER TABLE for new columns). No manual SQL is needed.
+All schema migrations are automatic on startup (CREATE TABLE IF NOT EXISTS, ALTER TABLE for new columns). No manual SQL or other steps are needed **when you stay on the same database backend** (SQLite to SQLite, PostgreSQL to PostgreSQL). Switching from SQLite to PostgreSQL is a data move with manual steps and gaps: see [Migrating to PostgreSQL](#migrating-to-postgresql).
 
 ### From v0.16.x to v0.17.0
 
-Admin hardening and dashboard release. No manual steps are required; the schema changes are applied automatically at startup.
+Admin hardening and dashboard release. Staying on the same backend, no manual steps are required: the schema changes are applied automatically at startup. (Moving from SQLite to PostgreSQL is a separate manual procedure, see [Migrating to PostgreSQL](#migrating-to-postgresql).)
 
 - **New environment variables (all optional, all forwarded by the shipped compose files with the defaults shown):** `BSMCP_ADMIN_2FA` (`off`), `BSMCP_TRUSTED_PROXIES` (unset), `BSMCP_SETTINGS_ENABLED` (`true`), `BSMCP_SETTINGS_ALLOWED_IPS` (unset), `BSMCP_UPDATE_CHECK` (`true`), plus the already-existing `BSMCP_ALLOWED_ORIGINS`, `BSMCP_MAX_SESSIONS_PER_TOKEN` (`5`), `BSMCP_STRUCTURE_CACHE_TTL_SECS` (`60`) and, on the worker, `BSMCP_INDEX_DELETION_SWEEP_SECONDS` (`3600`) which older compose files did not pass through. Older compose files silently drop these: copy the lines from the current `docker/*.yml`. Blank values count as unset.
 - **2FA is off by default.** Behaviour is unchanged until you set `BSMCP_ADMIN_2FA=optional|required`; read the first-enrolment window in [Admin two-factor](CONFIGURATION.md#admin-two-factor-totp) before enabling it.
@@ -427,7 +427,7 @@ Migration copies encrypted tokens as-is (portable when `BSMCP_ENCRYPTION_KEY` ma
 | --- | --- |
 | `refresh_tokens` | Every OAuth client must log in again once its access token expires. |
 | `global_settings` (kb scopes, cascade multipliers, embedder overrides and the encrypted embedder API key) | `/settings` reverts to the defaults and environment values; re-enter them. |
-| `admin_totp`, `admin_totp_recovery` | 2FA enrolment and recovery codes are lost; the first-enrolment window reopens for every admin (see [Admin two-factor](CONFIGURATION.md#admin-two-factor-totp)). Enrol again straight away. |
+| `admin_totp`, `admin_totp_recovery` | 2FA enrolment and recovery codes are lost. Security consequence: the account is back to the API token alone, and in `optional`/`required` mode the first-enrolment window reopens, so whoever signs in first with an admin's token can enrol their own authenticator and lock the real admin out until the host operator runs `admin-2fa reset` (see [Admin two-factor](CONFIGURATION.md#admin-two-factor-totp)). Sign in and enrol every admin immediately after the move, before exposing `/settings` to others (or keep it restricted with `BSMCP_SETTINGS_ALLOWED_IPS` until then). |
 | `index_jobs`, `index_meta` | Index job history, last walk times and webhook health counters reset; the worker rebuilds them on its next walk. |
 
 Copied encrypted tokens only work with the same `BSMCP_ENCRYPTION_KEY`.
@@ -446,7 +446,7 @@ Copied encrypted tokens only work with the same `BSMCP_ENCRYPTION_KEY`.
        external: true
        name: <exact volume name from step 1>
    ```
-3. Set `BSMCP_DB_BACKEND=postgres` and the same `BSMCP_ENCRYPTION_KEY`, then `docker compose -f docker/docker-compose.yml -f migrate.override.yml up -d`. The server's `BSMCP_DB_PATH` default is `/data/bookstack-mcp.db`.
+3. Set `BSMCP_DB_BACKEND=postgres` and the same `BSMCP_ENCRYPTION_KEY`, then `docker compose -f docker/docker-compose.yml -f migrate.override.yml up -d` (an `external` volume must already exist, which it does; the override merges into `bsmcp-server` only, verified with `docker compose config`). Compose derives the project name from the first file's directory (`docker`), so the new Postgres volumes get a different prefix than the old SQLite ones; that is expected. The server's `BSMCP_DB_PATH` default is `/data/bookstack-mcp.db`.
 4. Check `docker compose logs bsmcp-server` for `auto_migration_renamed`. If you see `auto_migration_failed` the server continues with an empty database and leaves the SQLite file in place: fix the cause and restart.
 5. After success remove the override and run `docker compose up -d` again. The SQLite file is renamed to `bookstack-mcp.db.migrated` in the old volume; keep it as a backup.
 
