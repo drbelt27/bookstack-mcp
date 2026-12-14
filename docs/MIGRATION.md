@@ -6,6 +6,37 @@
 
 All schema migrations are automatic on startup (CREATE TABLE IF NOT EXISTS, ALTER TABLE for new columns). No manual SQL is needed.
 
+### From v0.16.x to v0.17.0
+
+> **Release status.** This describes the transition from 0.16.1 (compose files without the new variables) to 0.17.0.
+>
+> **Status of these steps: written from the code and compose files. Real existing-volume upgrades (SQLite and PostgreSQL) and the PostgreSQL runtime have NOT been run end to end (no Docker engine available during development). Rehearse on a copy first.**
+
+**What changes.** The dashboard no longer logs in with a BookStack token. It uses a local admin account (name, password, authenticator) created once with a setup code from your environment. Admin pages stay closed until then. MCP, search and OAuth connectors keep working throughout (their tokens are untouched; they never gave dashboard access).
+
+**What is automatic.** On first start the server adds the `local_admin*` tables to the **same** database (SQLite stays SQLite, PostgreSQL stays PostgreSQL). Nothing is dropped or rewritten: OAuth tokens, settings, index and embeddings are kept. The new tables are not created again on later starts and an existing admin is never replaced by the setup code.
+
+**What you must do** (same-backend upgrade):
+
+1. **Back up first** and keep `BSMCP_ENCRYPTION_KEY` (the same key must start the new version; a different key makes stored secrets unreadable). SQLite: `scripts/update.sh` backs up automatically, or copy the volume file per [OPERATIONS.md](OPERATIONS.md#backup-and-restore). PostgreSQL: `docker compose -f docker/docker-compose.yml exec -T bsmcp-postgres pg_dump -U bsmcp bsmcp > bsmcp-$(date +%F).sql`.
+2. **Generate a setup code** (64 lowercase hex, CSPRNG) into a private `.env`:
+   ```bash
+   umask 077
+   printf 'BSMCP_ADMIN_SETUP_CODE=%s\n' "$(openssl rand -hex 32)" >> .env
+   chmod 600 .env
+   ```
+   Do not reuse a code from docs or chat, and do not put it in the compose file. (`scripts/install.sh` does this only for fresh installs; it never touches an existing `.env`.)
+3. **Update the compose files, not only the image.** `scripts/update.sh` pulls images but does not rewrite compose files. Copy the current `docker/docker-compose*.yml` (or add the four lines to the `bsmcp-server` service only): `BSMCP_ADMIN_SETUP_CODE`, `BSMCP_TRUSTED_PROXIES`, `BSMCP_SETTINGS_ENABLED`, `BSMCP_SETTINGS_ALLOWED_IPS`. Older compose files silently drop them, so the setup page would report "no code". Never forward the code to `bsmcp-embedder` or `bsmcp-worker`.
+4. **Restrict first setup.** Behind a reverse proxy set `BSMCP_TRUSTED_PROXIES` to the proxy/Docker gateway address and `BSMCP_SETTINGS_ALLOWED_IPS` to your admin addresses. Until the first admin is confirmed, anyone who can reach `/admin/setup` **and** knows the code could claim it.
+5. **Deploy and check readiness.** Pull and start (`docker compose --env-file .env -f <file> up -d`), then `curl -fsS http://127.0.0.1:8080/health` (liveness) and look for the `admin_setup_open` warning in `docker compose logs bsmcp-server` (the code is never logged). A connector (Claude) must still list tools. `/settings` now redirects to `/admin/login`; `/status`, `/stats`, `/webhooks` and the job-cancel routes reject Bearer tokens (scripts that called them with Bearer break by design: use the browser session).
+6. **Create the admin.** Open `https://<host>/admin/setup`: enter the code, a name and a password (12+ characters), scan the authenticator QR, confirm one OTP, and store the **10 recovery codes** (shown once). Then remove `BSMCP_ADMIN_SETUP_CODE` from `.env` and `docker compose up -d bsmcp-server`.
+7. **Old sessions and the old second factor.** Old `/settings` cookies are never accepted. `BSMCP_ADMIN_2FA` is ignored; the old token-keyed TOTP rows stay in `admin_totp` / `admin_totp_recovery` only so a rollback finds them, authorise nothing and are not migrated: you enrol a new authenticator in step 6.
+8. **Configure indexing credentials.** In `/settings`, save the BookStack token ID and secret for the embedder and worker. A complete encrypted DB pair takes precedence over environment credentials; removing the DB pair restores env fallback. The environment precedence is `BSMCP_INDEX_TOKEN_ID` + `BSMCP_INDEX_TOKEN_SECRET`, then `BSMCP_EMBED_TOKEN_ID` + `BSMCP_EMBED_TOKEN_SECRET` (complete pairs only). If neither DB nor env has a complete pair, the workers wait and do not claim jobs; HTTP liveness alone does not mean indexing is ready. To rotate, replace the stored pair in `/settings`; do not leave a stale DB token while changing only env. A DB credential that cannot be decrypted stops indexing instead of falling back. The reranker provider/key can also be saved in `/settings` and overrides env after an embedder restart. Remove or rotate stale env tokens after confirming the DB pair works.
+
+**Rollback.** Stop the stack, restore the backup from step 1 (the previous schema, plus the old image tag and old compose files), start it. Rolling back the image without the backup is not guaranteed: the old binary does not know the new tables but does not drop them. The old version will see its legacy 2FA rows again. Never use `docker compose down -v`.
+
+**Not implied.** Moving from SQLite to PostgreSQL is a separate manual procedure ([Migrating to PostgreSQL](#migrating-to-postgresql)); the migrator does not carry the admin account, OTP, recovery codes, settings or refresh tokens, so after such a move you run `/admin/setup` again with a new code. There is no automatic transfer of admin state between backends.
+
 ### From v0.13.x to v0.14.0
 
 - **New `BSMCP_BACKEND` selector (issue #156).** Default `bookstack`, behaviour unchanged. `libstack` points the server, embedder and worker at a LibStack instance via `BSMCP_LIBSTACK_URL` / `BSMCP_LIBSTACK_PUBLIC_URL` — see [LibStack backend](CONFIGURATION.md#libstack-backend).
@@ -215,7 +246,7 @@ The `bsmcp-worker` role now ships ONNX Runtime (~150 MB on-disk; runtime memory 
 #### What's new
 
 - **`/remember` protocol** — server-side reconstitution + memory CRUD. 12 MCP tools: `remember_briefing`, `remember_whoami`, `remember_user`, `remember_config`, `remember_identity`, `remember_directory`, `remember_journal`, `remember_collage`, `remember_shared_collage`, `remember_user_journal`, `remember_audit`, `remember_search`. HTTP form: `POST /remember/v1/{resource}/{action}`.
-- **`/settings` UI** — browser-based configuration page, token-gated via `/authorize`. Settings session cookie stored server-side (in-memory, 8h TTL).
+- **`/settings` UI** — browser-based configuration page, gated by the local admin account (password + authenticator). Session cookie stored server-side (in-memory, 8h TTL).
 - **YAML-frontmatter provenance** — every collection write stamps `written_by`, `ai_identity_ouid`, `user_id`, `written_at`, `trace_id`, `resource`, `key`, `supersedes_page` at the top of the page body. Invisible in BookStack's renderer; readable by tools.
 - **Soft delete** — `remember_*_collection action=delete` prepends `[archived]` to the page name and stamps `deleted: true` in frontmatter rather than hard-deleting.
 - **`remember_audit` log** — server-side audit table, scoped to the calling user, captures every write with trace_id and target_page_id.

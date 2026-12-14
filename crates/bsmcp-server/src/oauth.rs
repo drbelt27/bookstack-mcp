@@ -50,10 +50,6 @@ pub struct AuthorizeParams {
     state: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
-    /// When set to "/settings", short-circuits the OAuth code flow: after validating
-    /// the BookStack token, the server issues a settings-session cookie and redirects
-    /// the browser directly to /settings. Used by the in-server settings UI.
-    return_to: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +62,6 @@ pub struct AuthorizeFormSubmit {
     state: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
-    return_to: Option<String>,
 }
 
 impl Drop for AuthorizeFormSubmit {
@@ -146,11 +141,6 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-/// Returns true if the given path is a safe in-server redirect (no scheme/host).
-fn is_safe_internal_path(s: &str) -> bool {
-    s.starts_with('/') && !s.starts_with("//") && !s.contains(':')
-}
-
 fn render_login_form(
     params: &AuthorizeParams,
     backend: &BackendConfig,
@@ -190,11 +180,6 @@ fn render_login_form(
     }
     if let Some(ref m) = params.code_challenge_method {
         hidden_fields.push(hidden("code_challenge_method", m));
-    }
-    if let Some(ref r) = params.return_to {
-        if is_safe_internal_path(r) {
-            hidden_fields.push(hidden("return_to", r));
-        }
     }
 
     let bs_url = html_escape(backend.public_url.trim_end_matches('/'));
@@ -312,47 +297,29 @@ pub async fn handle_resource_metadata(
 
 pub async fn handle_authorize(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
     Query(params): Query<AuthorizeParams>,
 ) -> Response {
-    // Browser settings flow bypasses the OAuth code dance entirely — no PKCE required,
-    // no response_type check. The form renders, the user enters their token, and on
-    // success the server sets a session cookie and redirects to the return_to path.
-    let is_settings_flow = params
-        .return_to
-        .as_deref()
-        .map(|p| p == "/settings")
-        .unwrap_or(false);
-
-    if is_settings_flow {
-        let ip = state.net.client_ip(peer.ip(), &headers);
-        if let Some(r) = settings_gate(&state, ip) {
-            return r;
-        }
+    // `return_to=/settings` is ignored: admin sign-in is the local account at
+    // /admin/login, never this BookStack-token form.
+    if params.response_type != "code" {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_response_type",
+            Some("Only response_type=code is supported"),
+        );
     }
-    if !is_settings_flow {
-        if params.response_type != "code" {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "unsupported_response_type",
-                Some("Only response_type=code is supported"),
-            );
-        }
-        if params.code_challenge.is_none() {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                Some("code_challenge is required (PKCE)"),
-            );
-        }
+    if params.code_challenge.is_none() {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("code_challenge is required (PKCE)"),
+        );
     }
     Html(render_login_form(&params, &state.backend, None)).into_response()
 }
 
 /// `/settings` disabled -> 404; client IP outside the allowlist -> 403.
-/// Shared by the settings routes, the `/authorize?return_to=/settings` flow
-/// and the `/status` cookie path.
+/// Shared by the settings routes and the `/status` cookie path.
 pub(crate) fn settings_gate(state: &AppState, ip: IpAddr) -> Option<Response> {
     if !state.net.settings_enabled() {
         return Some(StatusCode::NOT_FOUND.into_response());
@@ -378,23 +345,9 @@ pub async fn handle_authorize_submit(
     headers: HeaderMap,
     Form(form): Form<AuthorizeFormSubmit>,
 ) -> Response {
-    let is_settings_flow = form
-        .return_to
-        .as_deref()
-        .map(|p| p == "/settings")
-        .unwrap_or(false);
-    let flow = if is_settings_flow {
-        "settings"
-    } else {
-        "oauth"
-    };
+    let flow = "oauth";
     let ip = state.net.client_ip(peer.ip(), &headers);
 
-    if is_settings_flow {
-        if let Some(r) = settings_gate(&state, ip) {
-            return r;
-        }
-    }
     if let Err(retry) = state.authorize_guard.check(ip, Instant::now()) {
         crate::login_guard::audit(
             flow,
@@ -406,7 +359,7 @@ pub async fn handle_authorize_submit(
         return too_many(retry, "Too many authorization attempts, try again later");
     }
 
-    if !is_settings_flow && form.response_type != "code" {
+    if form.response_type != "code" {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "unsupported_response_type",
@@ -457,40 +410,8 @@ pub async fn handle_authorize_submit(
             state: form.state.clone(),
             code_challenge: form.code_challenge.clone(),
             code_challenge_method: form.code_challenge_method.clone(),
-            return_to: form.return_to.clone(),
         };
         return Html(render_login_form(&params, &state.backend, Some(msg))).into_response();
-    }
-
-    // Browser settings flow: skip the OAuth code dance entirely. Issue a settings
-    // session, set the cookie, and redirect to the return path.
-    if is_settings_flow {
-        // Second factor (issue #45): no session until it passes.
-        if let Some(step) =
-            crate::admin_2fa::login_gate(&state, ip, &form.token_id, &form.token_secret).await
-        {
-            return step;
-        }
-        if matches!(bs_client.is_admin().await, Ok(true)) {
-            crate::stats::record_admin_login(state.index_db.as_ref()).await;
-        }
-        let session_id = crate::settings_ui::issue_settings_session(
-            &state.settings_sessions,
-            &form.token_id,
-            &form.token_secret,
-            false,
-        )
-        .await;
-        let cookie = crate::settings_ui::build_session_cookie(&session_id);
-        tracing::info!("oauth_settings_session_issued");
-        return (
-            StatusCode::FOUND,
-            [
-                (header::SET_COOKIE, cookie),
-                (header::LOCATION, "/settings".to_string()),
-            ],
-        )
-            .into_response();
     }
 
     let code = uuid::Uuid::new_v4().to_string();

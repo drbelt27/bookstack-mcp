@@ -2,23 +2,18 @@
 //! runs, last webhook (received and rejected), backups, and a button that
 //! runs the doctor checks. Non-admins keep the page exactly as before.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bsmcp_common::db::IndexDb;
-use bsmcp_common::settings::hash_token_id;
 
 use crate::admin_ui::{esc, page, respond, Features};
 use crate::doctor::{self, Status};
-use crate::settings_ui;
-use crate::sse::{self, AppState};
+use crate::sse::AppState;
 
-const ADMIN_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Unauthenticated webhook rejections write to the DB at most this often, so
 /// a flood of bad requests cannot turn into a flood of writes.
 const REJECT_WRITE_GAP_SECS: i64 = 60;
@@ -78,53 +73,6 @@ pub async fn record_webhook_rejected(db: &dyn IndexDb) {
         .await;
 }
 
-// --- Admin detection ---
-
-/// Credentials of the caller: Bearer token or settings-session cookie.
-pub(crate) async fn caller_credentials(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Option<(String, String)> {
-    if let Ok(c) = sse::resolve_credentials(
-        headers,
-        state.db.as_ref(),
-        &state.known_urls,
-        state.backend.kind,
-    )
-    .await
-    {
-        return Some(c);
-    }
-    settings_ui::resolve_session(headers, &state.settings_sessions).await
-}
-
-/// Admin verdict, cached per token so an auto-refreshing page does not
-/// spend the token's API budget on `is_admin` every 5 seconds.
-pub(crate) async fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
-    let Some((id, secret)) = caller_credentials(state, headers).await else {
-        return false;
-    };
-    let key = hash_token_id(&id);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some((at, v)) = cache.lock().unwrap().get(&key) {
-        if at.elapsed() < ADMIN_CACHE_TTL {
-            return *v;
-        }
-    }
-    let verdict = state
-        .backend_client(&id, &secret)
-        .is_admin()
-        .await
-        .unwrap_or(false);
-    let mut map = cache.lock().unwrap();
-    if map.len() > 256 {
-        map.clear();
-    }
-    map.insert(key, (Instant::now(), verdict));
-    verdict
-}
-
 // --- Rendering ---
 
 fn row(label: &str, value: &str) -> String {
@@ -149,11 +97,8 @@ async fn newest_backup(dir: std::path::PathBuf) -> Option<i64> {
     .flatten()
 }
 
-/// The System card, or an empty string for non-admins.
-pub async fn render(state: &AppState, headers: &HeaderMap) -> String {
-    if !is_admin(state, headers).await {
-        return String::new();
-    }
+/// The System card. Callers must already hold the local admin gate.
+pub async fn render(state: &AppState) -> String {
     let meta =
         |k: &'static str| async move { state.index_db.get_index_meta(k).await.ok().flatten() };
     let mut out = String::from(r#"<h2>System (admin)</h2><table class="kv"><tbody>"#);
@@ -247,17 +192,12 @@ fn status_class(s: Status) -> &'static str {
 }
 
 /// `POST /status/checks`: run the doctor and render the results as a page
-/// (a plain form post, no script). Admin + settings-session only, same-origin,
+/// (a plain form post, no script). Local admin cookie only, same-origin,
 /// one run at a time.
 pub async fn handle_checks(State(state): State<AppState>, headers: HeaderMap) -> Response {
     static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    if !settings_ui::settings_post_origin_allowed(&headers, &state.known_urls)
-        || settings_ui::resolve_session(&headers, &state.settings_sessions)
-            .await
-            .is_none()
-        || !is_admin(&state, &headers).await
-    {
-        return crate::admin_ui::forbidden(Features::of(&state));
+    if let Err(r) = crate::local_admin::admin_mutation_gate(&state, &headers).await {
+        return r;
     }
     let Ok(_guard) = RUNNING.try_lock() else {
         return checks_page(

@@ -13,12 +13,31 @@ use zeroize::Zeroizing;
 use bsmcp_common::config::{access_token_ttl, refresh_token_ttl};
 use bsmcp_common::db::{DbBackend, IndexDb, SemanticDb};
 use bsmcp_common::index::*;
-use bsmcp_common::settings::{AdminTotp, GlobalSettings};
+use bsmcp_common::settings::{AdminAccount, AdminTotp, GlobalSettings, RerankConfig};
 use bsmcp_common::types::*;
 use bsmcp_common::vector;
 
 const BASE64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
+
+fn credential_column_migration(conn: &Connection) -> Result<(), String> {
+    for col in [
+        "index_token_id_enc",
+        "index_token_secret_enc",
+        "rerank_config_json",
+        "rerank_api_key_enc",
+    ] {
+        match conn.execute_batch(&format!(
+            "ALTER TABLE global_settings ADD COLUMN {col} TEXT"
+        )) {
+            Ok(()) => {}
+            Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                if msg.starts_with("duplicate column name:") => {}
+            Err(e) => return Err(format!("credential column migration: {e}")),
+        }
+    }
+    Ok(())
+}
 
 pub struct SqliteDb {
     conn: Arc<Mutex<Connection>>,
@@ -58,7 +77,12 @@ impl SqliteDb {
                  /* Issue #48 — embedder overrides (JSON) and the provider API
                     key (AES-GCM, same key as the token tables). */
                  embed_settings_json TEXT,
-                 embed_api_key_enc TEXT
+                 embed_api_key_enc TEXT,
+                 /* BookStack indexing token pair (AES-GCM), written together. */
+                 index_token_id_enc TEXT,
+                 index_token_secret_enc TEXT,
+                 rerank_config_json TEXT,
+                 rerank_api_key_enc TEXT
                  /* Issue #122 — the v0.13.0-RC `indexed_shelves_json` column
                     (and the v0.12.x `hive_shelf_id` + `user_journals_shelf_id`
                     columns it replaced) are dropped via the migration block
@@ -82,6 +106,34 @@ impl SqliteDb {
                  code_hash TEXT NOT NULL,
                  PRIMARY KEY (token_hash, code_hash)
              );
+             /* Admin bootstrap — the one local admin. id is pinned to 1 so a
+                second row is impossible; only state='active' authenticates. */
+             CREATE TABLE IF NOT EXISTS local_admin (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 name TEXT NOT NULL,
+                 password_phc TEXT NOT NULL,
+                 secret_enc TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK (state IN ('pending', 'active')),
+                 last_used_step INTEGER NOT NULL DEFAULT 0,
+                 auth_epoch INTEGER NOT NULL DEFAULT 1,
+                 expires_at INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS local_admin_recovery (
+                 code_hash TEXT PRIMARY KEY
+             );
+             /* Host-issued reset code (hash only). Row presence = the account went
+                through a reset; code_hash is blanked when redeemed. */
+             CREATE TABLE IF NOT EXISTS local_admin_reset (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 code_hash TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             /* auth_epoch must stay monotonic or revoked sessions revive: a reset
+                has to UPDATE the row, never delete it. */
+             CREATE TRIGGER IF NOT EXISTS local_admin_no_delete
+                 BEFORE DELETE ON local_admin
+                 BEGIN SELECT RAISE(ABORT, 'local_admin row must not be deleted'); END;
              DROP TABLE IF EXISTS registrations;
              /* v1.0.0 — DB-as-index. Mirror of every BookStack content item we
                 care about. Phase 3 ships the schema only; the reconciliation
@@ -242,6 +294,7 @@ impl SqliteDb {
         ] {
             conn.execute_batch(sql).ok();
         }
+        credential_column_migration(&conn).expect("Failed to migrate credential columns");
 
         // Issue #54 — job lifecycle columns on index_jobs. The matching
         // embed_jobs migration runs in init_semantic_tables. SQLite has no
@@ -640,6 +693,53 @@ impl DbBackend for SqliteDb {
         .map_err(|e| format!("Task failed: {e}"))?
     }
 
+    async fn save_admin_settings(
+        &self,
+        epoch: i64,
+        settings: &GlobalSettings,
+        embed_key: Option<Option<&str>>,
+        index_pair: Option<Option<(&str, &str)>>,
+        rerank: Option<&RerankConfig>,
+    ) -> Result<(), String> {
+        let conn = self.conn.clone();
+        let scopes = serde_json::to_string(&settings.kb_scopes).map_err(|e| e.to_string())?;
+        let cascade =
+            serde_json::to_string(&settings.cascade_multipliers).map_err(|e| e.to_string())?;
+        let embed = serde_json::to_string(&settings.embed).map_err(|e| e.to_string())?;
+        let key = embed_key.map(|k| k.map(|v| self.encrypt(v)));
+        let pair = index_pair.map(|p| p.map(|(i, s)| (self.encrypt(i), self.encrypt(s))));
+        let rerank = rerank
+            .map(|r| -> Result<_, String> {
+                Ok((
+                    serde_json::to_string(r).map_err(|e| e.to_string())?,
+                    r.api_key.as_deref().map(|k| self.encrypt(k)),
+                ))
+            })
+            .transpose()?;
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let n: i64 = tx.query_row(
+                "SELECT count(*) FROM local_admin WHERE id = 1 AND state = 'active' AND auth_epoch = ?1",
+                params![epoch], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if n != 1 { return Err("admin session revoked".into()); }
+            tx.execute("UPDATE global_settings SET updated_at = ?1, set_by_token_hash = ?2, kb_scopes_json = ?3, cascade_multipliers_json = ?4, embed_settings_json = ?5 WHERE id = 1",
+                params![SqliteDb::now_secs(), bsmcp_common::settings::hash_token_id("local-admin"), scopes, cascade, embed]).map_err(|e| e.to_string())?;
+            if let Some(k) = key {
+                tx.execute("UPDATE global_settings SET embed_api_key_enc = ?1 WHERE id = 1", params![k]).map_err(|e| e.to_string())?;
+            }
+            if let Some(p) = pair {
+                let (i, s) = p.map_or((None, None), |(i, s)| (Some(i), Some(s)));
+                tx.execute("UPDATE global_settings SET index_token_id_enc = ?1, index_token_secret_enc = ?2 WHERE id = 1", params![i, s]).map_err(|e| e.to_string())?;
+            }
+            if let Some((json, k)) = rerank {
+                tx.execute("UPDATE global_settings SET rerank_config_json = ?1, rerank_api_key_enc = ?2 WHERE id = 1", params![json, k]).map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())
+        }).await.map_err(|e| e.to_string())?
+    }
+
     async fn get_embed_api_key(&self) -> Result<Option<String>, String> {
         let conn = self.conn.clone();
         let enc: Option<String> = tokio::task::spawn_blocking(move || {
@@ -673,6 +773,114 @@ impl DbBackend for SqliteDb {
             )
             .map(|_| ())
             .map_err(|e| format!("set_embed_api_key: {e}"))
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn get_rerank_config(&self) -> Result<Option<RerankConfig>, String> {
+        let conn = self.conn.clone();
+        let (json, enc): (Option<String>, Option<String>) =
+            tokio::task::spawn_blocking(move || {
+                let conn = conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT rerank_config_json, rerank_api_key_enc FROM global_settings WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| format!("get_rerank_config: settings row unreadable or missing: {e}"))
+            })
+            .await
+            .map_err(|e| format!("Task failed: {e}"))??;
+        let Some(json) = json else { return Ok(None) };
+        let mut cfg: RerankConfig =
+            serde_json::from_str(&json).map_err(|_| "rerank config is unreadable".to_string())?;
+        if let Some(e) = enc {
+            cfg.api_key = Some(
+                self.decrypt(&e)
+                    .ok_or_else(|| "rerank API key cannot be decrypted".to_string())?,
+            );
+        }
+        Ok(Some(cfg))
+    }
+
+    async fn save_rerank_config(&self, config: &RerankConfig) -> Result<(), String> {
+        let conn = self.conn.clone();
+        let json = serde_json::to_string(config).map_err(|e| format!("save_rerank_config: {e}"))?;
+        let enc = config.api_key.as_deref().map(|k| self.encrypt(k));
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "UPDATE global_settings SET rerank_config_json = ?1, rerank_api_key_enc = ?2 WHERE id = 1",
+                params![json, enc],
+            )
+            .map_err(|e| format!("save_rerank_config: {e}"))
+            .and_then(|n| {
+                (n == 1)
+                    .then_some(())
+                    .ok_or_else(|| "save_rerank_config: settings row missing".to_string())
+            })
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn get_index_credentials(&self) -> Result<Option<(String, String)>, String> {
+        let conn = self.conn.clone();
+        let row: Option<(Option<String>, Option<String>)> =
+            tokio::task::spawn_blocking(move || {
+                let conn = conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT index_token_id_enc, index_token_secret_enc FROM global_settings WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| format!("get_index_credentials: settings row unreadable or missing: {e}"))
+                .map(Some)
+            })
+            .await
+            .map_err(|e| format!("Task failed: {e}"))??;
+        match row {
+            Some((None, None)) | None => Ok(None),
+            Some((Some(i), Some(s))) => match (self.decrypt(&i), self.decrypt(&s)) {
+                (Some(i), Some(s)) => Ok(Some((i, s))),
+                _ => Err("index credentials cannot be decrypted".to_string()),
+            },
+            // A half-written pair is corruption, not "absent".
+            Some(_) => Err("index credentials are incomplete".to_string()),
+        }
+    }
+
+    async fn set_index_credentials(&self, id: &str, secret: &str) -> Result<(), String> {
+        let conn = self.conn.clone();
+        let (i, s) = (self.encrypt(id), self.encrypt(secret));
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "UPDATE global_settings SET index_token_id_enc = ?1, index_token_secret_enc = ?2 WHERE id = 1",
+                params![i, s],
+            )
+            .map_err(|e| format!("set_index_credentials: {e}"))
+            .and_then(|n| {
+                (n == 1)
+                    .then_some(())
+                    .ok_or_else(|| "set_index_credentials: settings row missing".to_string())
+            })
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn clear_index_credentials(&self) -> Result<(), String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "UPDATE global_settings SET index_token_id_enc = NULL, index_token_secret_enc = NULL WHERE id = 1",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("clear_index_credentials: {e}"))
         })
         .await
         .map_err(|e| format!("Task failed: {e}"))?
@@ -825,6 +1033,288 @@ impl DbBackend for SqliteDb {
                 )
                 .map_err(|e| format!("consume_admin_recovery_code: {e}"))?;
             Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn admin_account(&self) -> Result<Option<AdminAccount>, String> {
+        let conn = self.conn.clone();
+        let row = tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.query_row(
+                "SELECT name, password_phc, secret_enc, state, last_used_step, auth_epoch, expires_at
+                 FROM local_admin WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)? == "active",
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(format!("admin_account: {e}")),
+            })
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))??;
+        row.map(
+            |(name, password_phc, enc, active, last_used_step, auth_epoch, expires_at)| {
+                let secret_b32 = self.decrypt(&enc).ok_or_else(|| {
+                    "admin_account: stored secret cannot be decrypted".to_string()
+                })?;
+                Ok(AdminAccount {
+                    name,
+                    password_phc,
+                    secret_b32,
+                    active,
+                    last_used_step,
+                    auth_epoch,
+                    expires_at,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn begin_admin_setup(
+        &self,
+        name: &str,
+        password_phc: &str,
+        secret_b32: &str,
+        expires_at: i64,
+    ) -> Result<bool, String> {
+        let now = SqliteDb::now_secs();
+        if expires_at <= now {
+            return Err("begin_admin_setup: expires_at must be in the future".into());
+        }
+        let conn = self.conn.clone();
+        let (name, phc, enc) = (
+            name.to_string(),
+            password_phc.to_string(),
+            self.encrypt(secret_b32),
+        );
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "INSERT INTO local_admin (id, name, password_phc, secret_enc, state, expires_at, updated_at)
+                     VALUES (1, ?1, ?2, ?3, 'pending', ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE
+                       SET name = excluded.name, password_phc = excluded.password_phc,
+                           secret_enc = excluded.secret_enc, expires_at = excluded.expires_at,
+                           last_used_step = 0, auth_epoch = local_admin.auth_epoch + 1,
+                           updated_at = excluded.updated_at
+                       WHERE local_admin.state = 'pending' AND local_admin.expires_at <= ?5
+                         AND NOT EXISTS (SELECT 1 FROM local_admin_reset)",
+                    params![name, phc, enc, expires_at, now],
+                )
+                .map_err(|e| format!("begin_admin_setup: {e}"))?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn complete_admin_setup(
+        &self,
+        expected_epoch: i64,
+        totp_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        let hashes = recovery_hashes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("complete_admin_setup: {e}"))?;
+            let now = SqliteDb::now_secs();
+            let n = tx
+                .execute(
+                    "UPDATE local_admin SET state = 'active', last_used_step = ?2,
+                        auth_epoch = auth_epoch + 1, expires_at = 0, updated_at = ?3
+                     WHERE id = 1 AND state = 'pending' AND auth_epoch = ?1 AND expires_at > ?3",
+                    params![expected_epoch, totp_step, now],
+                )
+                .map_err(|e| format!("complete_admin_setup: {e}"))?;
+            if n == 0 {
+                return Ok(false);
+            }
+            tx.execute("DELETE FROM local_admin_recovery", [])
+                .map_err(|e| format!("complete_admin_setup: {e}"))?;
+            tx.execute("DELETE FROM local_admin_reset", [])
+                .map_err(|e| format!("complete_admin_setup: {e}"))?;
+            for c in &hashes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_admin_recovery (code_hash) VALUES (?1)",
+                    params![c],
+                )
+                .map_err(|e| format!("complete_admin_setup: {e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("complete_admin_setup: {e}"))?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn admin_auth_epoch(&self) -> Result<i64, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.query_row("SELECT auth_epoch FROM local_admin WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(0),
+                e => Err(format!("admin_auth_epoch: {e}")),
+            })
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn advance_admin_step(&self, step: i64) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE local_admin SET last_used_step = ?1
+                     WHERE id = 1 AND state = 'active' AND last_used_step < ?1",
+                    params![step],
+                )
+                .map_err(|e| format!("advance_admin_step: {e}"))?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn consume_local_admin_recovery_code(&self, code_hash: &str) -> Result<bool, String> {
+        let conn = self.conn.clone();
+        let h = code_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "DELETE FROM local_admin_recovery WHERE code_hash = ?1",
+                    params![h],
+                )
+                .map_err(|e| format!("consume_local_admin_recovery_code: {e}"))?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn reset_local_admin_with_code(
+        &self,
+        code_hash: &str,
+        expires_at: i64,
+    ) -> Result<i64, String> {
+        let now = SqliteDb::now_secs();
+        if code_hash.is_empty() || expires_at <= now {
+            return Err("reset_local_admin_with_code: bad hash or expiry".into());
+        }
+        // Wrong BSMCP_ENCRYPTION_KEY: the stored secret cannot be decrypted, so refuse
+        // before touching anything (admin_account is Err in that case).
+        if self.admin_account().await?.is_none() {
+            return Err("no activated admin account to reset".to_string());
+        }
+        let conn = self.conn.clone();
+        let (h, empty_secret) = (code_hash.to_string(), self.encrypt(""));
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            let e = |e: rusqlite::Error| format!("reset_local_admin_with_code: {e}");
+            let tx = conn.transaction().map_err(e)?;
+            let n = tx
+                .execute(
+                    "UPDATE local_admin SET state = 'active', password_phc = '', secret_enc = ?1,
+                        last_used_step = 0, auth_epoch = auth_epoch + 1, expires_at = 0, updated_at = ?2
+                     WHERE id = 1 AND (state = 'active'
+                        OR EXISTS (SELECT 1 FROM local_admin_reset))",
+                    params![empty_secret, now],
+                )
+                .map_err(e)?;
+            if n == 0 {
+                return Err("no activated admin account to reset".to_string());
+            }
+            tx.execute("DELETE FROM local_admin_recovery", []).map_err(e)?;
+            tx.execute(
+                "INSERT INTO local_admin_reset (id, code_hash, expires_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET code_hash = excluded.code_hash,
+                    expires_at = excluded.expires_at",
+                params![h, expires_at],
+            )
+            .map_err(e)?;
+            let epoch = tx
+                .query_row("SELECT auth_epoch FROM local_admin WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(e)?;
+            tx.commit().map_err(e)?;
+            Ok(epoch)
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+    }
+
+    async fn redeem_local_admin_reset(
+        &self,
+        code_hash: &str,
+        password_phc: &str,
+        secret_b32: &str,
+        pending_expires_at: i64,
+    ) -> Result<Option<i64>, String> {
+        if code_hash.is_empty() {
+            return Ok(None);
+        }
+        let now = SqliteDb::now_secs();
+        let conn = self.conn.clone();
+        let (h, phc, enc) = (
+            code_hash.to_string(),
+            password_phc.to_string(),
+            self.encrypt(secret_b32),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            let e = |e: rusqlite::Error| format!("redeem_local_admin_reset: {e}");
+            let tx = conn.transaction().map_err(e)?;
+            let used = tx
+                .execute(
+                    "UPDATE local_admin_reset SET code_hash = ''
+                     WHERE id = 1 AND code_hash = ?1 AND expires_at > ?2",
+                    params![h, now],
+                )
+                .map_err(e)?;
+            if used == 0 {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE local_admin SET state = 'pending', password_phc = ?1, secret_enc = ?2,
+                    last_used_step = 0, auth_epoch = auth_epoch + 1, expires_at = ?3, updated_at = ?4
+                 WHERE id = 1",
+                params![phc, enc, pending_expires_at, now],
+            )
+            .map_err(e)?;
+            let epoch = tx
+                .query_row("SELECT auth_epoch FROM local_admin WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(e)?;
+            tx.commit().map_err(e)?;
+            Ok(Some(epoch))
         })
         .await
         .map_err(|e| format!("Task failed: {e}"))?
@@ -4264,9 +4754,158 @@ mod lifecycle_tests {
         std::fs::remove_file(&path).ok();
     }
 
+    #[test]
+    fn credential_columns_upgrade_old_schema_and_reject_other_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "bsmcp-old-{}-{}.db",
+            std::process::id(),
+            TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE global_settings (id INTEGER PRIMARY KEY, updated_at INTEGER NOT NULL DEFAULT 0); INSERT INTO global_settings(id) VALUES (1);"
+        ).unwrap();
+        let db = SqliteDb::open(&path, "test-encryption-key-thirty-two-chars-long");
+        for col in [
+            "index_token_id_enc",
+            "index_token_secret_enc",
+            "rerank_config_json",
+            "rerank_api_key_enc",
+        ] {
+            let sql = format!("SELECT {col} FROM global_settings");
+            db.conn.lock().unwrap().prepare(&sql).unwrap();
+        }
+        drop(db);
+        let err = credential_column_migration(&rusqlite::Connection::open_in_memory().unwrap())
+            .unwrap_err();
+        assert!(err.contains("no such table"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_admin_settings_save_after_reset_is_rejected() {
+        use bsmcp_common::db::DbBackend;
+        let db = temp_db();
+        let expiry = SqliteDb::now_secs() + 600;
+        assert!(db
+            .begin_admin_setup("admin", "hash", "secret", expiry)
+            .await
+            .unwrap());
+        assert!(db.complete_admin_setup(1, 1, &[]).await.unwrap());
+        let gated_epoch = db.admin_auth_epoch().await.unwrap();
+        db.reset_local_admin_with_code("reset-hash", expiry)
+            .await
+            .unwrap();
+        let mut settings = db.get_global_settings().await.unwrap();
+        settings.embed.batch_size = Some(42);
+        let rerank = RerankConfig {
+            provider: "local".into(),
+            ..Default::default()
+        };
+        assert!(db
+            .save_admin_settings(
+                gated_epoch,
+                &settings,
+                Some(Some("api-key")),
+                Some(Some(("id", "secret"))),
+                Some(&rerank)
+            )
+            .await
+            .is_err());
+        assert_ne!(
+            db.get_global_settings().await.unwrap().embed.batch_size,
+            Some(42)
+        );
+        assert!(db.get_embed_api_key().await.unwrap().is_none());
+        assert!(db.get_index_credentials().await.unwrap().is_none());
+        assert!(db.get_rerank_config().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rerank_config_encrypted_round_trip_and_fail_closed() {
+        use bsmcp_common::db::DbBackend;
+        let path = env::temp_dir().join(format!(
+            "bsmcp-test-rerank-{}-{}.db",
+            std::process::id(),
+            TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db = SqliteDb::open(&path, "test-encryption-key-thirty-two-chars-long");
+        assert!(db.get_rerank_config().await.unwrap().is_none());
+        let cfg = RerankConfig {
+            provider: "voyage".into(),
+            model: Some("rerank-2".into()),
+            api_url: Some("https://api.voyageai.com".into()),
+            api_key: Some("SENTINEL-rerank-key".into()),
+        };
+        db.save_rerank_config(&cfg).await.unwrap();
+        // A normal settings save must not clobber it.
+        let g = db.get_global_settings().await.unwrap();
+        db.save_global_settings(&g, "h").await.unwrap();
+        assert_eq!(db.get_rerank_config().await.unwrap(), Some(cfg.clone()));
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(8).any(|w| w == b"SENTINEL"));
+        let other = SqliteDb::open(&path, "another-encryption-key-thirty-two-chars!");
+        assert!(other.get_rerank_config().await.is_err());
+        // Local provider, no key.
+        let local = RerankConfig {
+            provider: "local".into(),
+            ..Default::default()
+        };
+        db.save_rerank_config(&local).await.unwrap();
+        assert_eq!(db.get_rerank_config().await.unwrap(), Some(local));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM global_settings", [])
+            .unwrap();
+        assert!(db.save_rerank_config(&cfg).await.is_err());
+        assert!(db.get_rerank_config().await.is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
     /// Issue #48 — embed overrides round-trip and survive a save that does not
     /// touch them; the API key is write-only, encrypted at rest, and replaced
     /// or cleared on demand.
+    /// Indexing token pair: encrypted at rest, replaced as a pair, removable,
+    /// untouched by settings saves, and unreadable ciphertext is an Err.
+    #[tokio::test]
+    async fn index_credentials_encrypted_round_trip() {
+        use bsmcp_common::db::DbBackend;
+        let path = env::temp_dir().join(format!(
+            "bsmcp-test-idxcred-{}-{}.db",
+            std::process::id(),
+            TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db = SqliteDb::open(&path, "test-encryption-key-thirty-two-chars-long");
+        assert!(db.get_index_credentials().await.unwrap().is_none());
+        db.set_index_credentials("SENTINEL-id", "SENTINEL-secret")
+            .await
+            .unwrap();
+        let g = db.get_global_settings().await.unwrap();
+        db.save_global_settings(&g, "h").await.unwrap();
+        assert_eq!(
+            db.get_index_credentials().await.unwrap(),
+            Some(("SENTINEL-id".into(), "SENTINEL-secret".into()))
+        );
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(8).any(|w| w == b"SENTINEL"));
+        let other = SqliteDb::open(&path, "another-encryption-key-thirty-two-chars!");
+        assert!(other.get_index_credentials().await.is_err());
+        db.set_index_credentials("id2", "secret2").await.unwrap();
+        assert_eq!(
+            db.get_index_credentials().await.unwrap(),
+            Some(("id2".into(), "secret2".into()))
+        );
+        db.clear_index_credentials().await.unwrap();
+        assert!(db.get_index_credentials().await.unwrap().is_none());
+        // Missing singleton row: fail closed, never a silent Ok.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM global_settings", [])
+            .unwrap();
+        assert!(db.set_index_credentials("a", "b").await.is_err());
+        assert!(db.get_index_credentials().await.is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
     #[tokio::test]
     async fn embed_settings_and_encrypted_api_key_round_trip() {
         let path = env::temp_dir().join(format!(
@@ -4962,5 +5601,373 @@ mod lifecycle_tests {
             err.contains("get_book"),
             "error must point at the live-API fallback: {err}"
         );
+    }
+
+    // --- Local admin bootstrap ---
+
+    fn future() -> i64 {
+        SqliteDb::now_secs() + 600
+    }
+
+    fn sql(db: &SqliteDb, q: &str) {
+        db.conn.lock().unwrap().execute(q, []).unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_setup_pending_is_not_active_and_activates_once() {
+        let db = temp_db();
+        assert_eq!(db.admin_account().await.unwrap(), None);
+        assert_eq!(db.admin_auth_epoch().await.unwrap(), 0);
+        assert!(db
+            .begin_admin_setup("root", "phc", "SECRETB32", future())
+            .await
+            .unwrap());
+        let acc = db.admin_account().await.unwrap().unwrap();
+        assert!(!acc.active);
+        assert_eq!((acc.secret_b32.as_str(), acc.auth_epoch), ("SECRETB32", 1));
+        // Wrong epoch and replayed activation do nothing.
+        assert!(!db.complete_admin_setup(7, 10, &[]).await.unwrap());
+        assert!(db
+            .complete_admin_setup(1, 10, &["h1".into(), "h2".into()])
+            .await
+            .unwrap());
+        assert!(!db.complete_admin_setup(2, 11, &[]).await.unwrap());
+        let acc = db.admin_account().await.unwrap().unwrap();
+        assert!(acc.active);
+        assert_eq!((acc.last_used_step, acc.auth_epoch), (10, 2));
+        let n: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM local_admin_recovery", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn admin_setup_active_is_never_replaced_even_when_expired_or_code_still_set() {
+        let db = temp_db();
+        assert!(db
+            .begin_admin_setup("root", "phc", "S", future())
+            .await
+            .unwrap());
+        assert!(db.complete_admin_setup(1, 1, &[]).await.unwrap());
+        sql(&db, "UPDATE local_admin SET expires_at = 1");
+        assert!(!db
+            .begin_admin_setup("evil", "phc2", "S2", future())
+            .await
+            .unwrap());
+        assert_eq!(db.admin_account().await.unwrap().unwrap().name, "root");
+    }
+
+    #[tokio::test]
+    async fn admin_setup_live_pending_blocks_but_expired_pending_is_replaced() {
+        let db = temp_db();
+        assert!(db
+            .begin_admin_setup("a", "p1", "S1", future())
+            .await
+            .unwrap());
+        assert!(!db
+            .begin_admin_setup("b", "p2", "S2", future())
+            .await
+            .unwrap());
+        sql(&db, "UPDATE local_admin SET expires_at = 1");
+        // Expired pending cannot be activated...
+        assert!(!db.complete_admin_setup(1, 1, &[]).await.unwrap());
+        // ...but can be replaced; the epoch moves so the old attempt is dead.
+        assert!(db
+            .begin_admin_setup("b", "p2", "S2", future())
+            .await
+            .unwrap());
+        let acc = db.admin_account().await.unwrap().unwrap();
+        assert_eq!((acc.name.as_str(), acc.auth_epoch), ("b", 2));
+        assert!(!db.complete_admin_setup(1, 1, &[]).await.unwrap());
+        assert!(db.complete_admin_setup(2, 1, &[]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn admin_setup_concurrent_begins_yield_one_account() {
+        let db = Arc::new(temp_db());
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    db.begin_admin_setup(&format!("u{i}"), "p", "s", future())
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            wins += t.await.unwrap() as u32;
+        }
+        assert_eq!(wins, 1);
+        let n: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM local_admin", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        // A second id is impossible at the schema level.
+        let r = db.conn.lock().unwrap().execute(
+            "INSERT INTO local_admin (id, name, password_phc, secret_enc, state) VALUES (2,'x','p','s','pending')", []);
+        assert!(r.is_err());
+    }
+
+    async fn active_admin(db: &SqliteDb) {
+        assert!(db
+            .begin_admin_setup("root", "phc", "S", future())
+            .await
+            .unwrap());
+        assert!(db
+            .complete_admin_setup(1, 5, &["rc1".into(), "rc2".into()])
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn recovery_code_is_single_use_even_when_raced() {
+        let db = std::sync::Arc::new(temp_db());
+        active_admin(&db).await;
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                tokio::spawn(
+                    async move { db.consume_local_admin_recovery_code("rc1").await.unwrap() },
+                )
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            wins += t.await.unwrap() as u32;
+        }
+        assert_eq!(wins, 1);
+        assert!(!db.consume_local_admin_recovery_code("nope").await.unwrap());
+        assert!(db.consume_local_admin_recovery_code("rc2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn reset_needs_an_activated_account_and_a_future_expiry() {
+        let db = temp_db();
+        assert!(
+            db.reset_local_admin_with_code("h", future()).await.is_err(),
+            "no account"
+        );
+        assert!(db
+            .begin_admin_setup("root", "phc", "S", future())
+            .await
+            .unwrap());
+        assert!(
+            db.reset_local_admin_with_code("h", future()).await.is_err(),
+            "first setup is not resettable"
+        );
+        assert!(db.complete_admin_setup(1, 5, &[]).await.unwrap());
+        assert!(
+            db.reset_local_admin_with_code("h", 1).await.is_err(),
+            "past expiry"
+        );
+        assert!(db.reset_local_admin_with_code("", future()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reset_updates_in_place_revokes_and_redeems_once() {
+        let db = temp_db();
+        active_admin(&db).await; // epoch 2
+        let epoch = db
+            .reset_local_admin_with_code("rh", future())
+            .await
+            .unwrap();
+        assert_eq!(epoch, 3);
+        assert_eq!(
+            db.admin_auth_epoch().await.unwrap(),
+            3,
+            "live cookies denied"
+        );
+        let a = db.admin_account().await.unwrap().unwrap();
+        assert!(
+            a.active && a.name == "root" && a.password_phc.is_empty() && a.secret_b32.is_empty()
+        );
+        assert!(
+            !db.consume_local_admin_recovery_code("rc1").await.unwrap(),
+            "recovery cleared"
+        );
+        // Env setup cannot take over, active or abandoned-pending.
+        assert!(!db
+            .begin_admin_setup("evil", "p", "S", future())
+            .await
+            .unwrap());
+        // Wrong hash, blank hash.
+        assert!(db
+            .redeem_local_admin_reset("zz", "p", "S2", future())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .redeem_local_admin_reset("", "p", "S2", future())
+            .await
+            .unwrap()
+            .is_none());
+        let e = db
+            .redeem_local_admin_reset("rh", "newphc", "S2", future())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e, 4);
+        let a = db.admin_account().await.unwrap().unwrap();
+        assert!(
+            !a.active && a.password_phc == "newphc" && a.secret_b32 == "S2" && a.name == "root"
+        );
+        // One use.
+        assert!(db
+            .redeem_local_admin_reset("rh", "x", "S3", future())
+            .await
+            .unwrap()
+            .is_none());
+        // Activation finishes it and clears the reset marker.
+        assert!(db.complete_admin_setup(4, 9, &["n1".into()]).await.unwrap());
+        assert!(db
+            .reset_local_admin_with_code("rh2", future())
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn reset_with_the_wrong_encryption_key_is_refused_and_changes_nothing() {
+        let path = std::env::temp_dir().join(format!("bsmcp-wk-{}-{}.db", std::process::id(), {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }));
+        let a = SqliteDb::open(&path, "key-A-thirty-two-characters-long-xx");
+        active_admin(&a).await;
+        let epoch = a.admin_auth_epoch().await.unwrap();
+        drop(a);
+        let b = SqliteDb::open(&path, "key-B-thirty-two-characters-long-xx");
+        assert!(b.reset_local_admin_with_code("rh", future()).await.is_err());
+        assert_eq!(b.admin_auth_epoch().await.unwrap(), epoch);
+        let a = SqliteDb::open(&path, "key-A-thirty-two-characters-long-xx");
+        let acc = a.admin_account().await.unwrap().unwrap();
+        assert!(acc.active && acc.password_phc == "phc" && acc.auth_epoch == epoch);
+        assert!(
+            a.consume_local_admin_recovery_code("rc1").await.unwrap(),
+            "recovery untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_code_expires_and_abandoned_redeem_can_be_reset_again() {
+        let db = temp_db();
+        active_admin(&db).await;
+        db.reset_local_admin_with_code("rh", future())
+            .await
+            .unwrap();
+        sql(&db, "UPDATE local_admin_reset SET expires_at = 1");
+        assert!(
+            db.redeem_local_admin_reset("rh", "p", "S2", future())
+                .await
+                .unwrap()
+                .is_none(),
+            "expired"
+        );
+        db.reset_local_admin_with_code("rh", future())
+            .await
+            .unwrap();
+        db.redeem_local_admin_reset("rh", "p", "S2", future())
+            .await
+            .unwrap()
+            .unwrap();
+        sql(&db, "UPDATE local_admin SET expires_at = 1"); // abandoned
+        assert!(
+            !db.begin_admin_setup("evil", "p", "S", future())
+                .await
+                .unwrap(),
+            "no env takeover"
+        );
+        db.reset_local_admin_with_code("rh3", future())
+            .await
+            .unwrap();
+        assert!(db
+            .redeem_local_admin_reset("rh3", "p", "S2", future())
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_redeem_has_one_winner() {
+        let db = std::sync::Arc::new(temp_db());
+        active_admin(&db).await;
+        db.reset_local_admin_with_code("rh", future())
+            .await
+            .unwrap();
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    db.redeem_local_admin_reset("rh", &format!("p{i}"), "S", future())
+                        .await
+                        .unwrap()
+                        .is_some()
+                })
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            wins += t.await.unwrap() as u32;
+        }
+        assert_eq!(wins, 1);
+    }
+
+    #[tokio::test]
+    async fn advance_admin_step_accepts_each_step_once_and_only_when_active() {
+        let db = temp_db();
+        assert!(!db.advance_admin_step(5).await.unwrap(), "no account");
+        assert!(db.begin_admin_setup("a", "p", "S", future()).await.unwrap());
+        assert!(!db.advance_admin_step(5).await.unwrap(), "pending");
+        assert!(db.complete_admin_setup(1, 3, &[]).await.unwrap());
+        assert!(
+            !db.advance_admin_step(3).await.unwrap(),
+            "replay of the setup step"
+        );
+        assert!(db.advance_admin_step(4).await.unwrap());
+        assert!(!db.advance_admin_step(4).await.unwrap());
+        assert!(!db.advance_admin_step(2).await.unwrap(), "older step");
+        assert_eq!(db.admin_account().await.unwrap().unwrap().last_used_step, 4);
+    }
+
+    #[tokio::test]
+    async fn admin_account_undecryptable_secret_is_an_error_not_none() {
+        let db = temp_db();
+        assert!(db.begin_admin_setup("a", "p", "S", future()).await.unwrap());
+        sql(&db, "UPDATE local_admin SET secret_enc = 'garbage'");
+        assert!(db
+            .admin_account()
+            .await
+            .unwrap_err()
+            .contains("cannot be decrypted"));
+    }
+
+    #[tokio::test]
+    async fn admin_row_cannot_be_deleted_so_epoch_stays_monotonic() {
+        let db = temp_db();
+        assert!(db.begin_admin_setup("a", "p", "S", future()).await.unwrap());
+        assert!(db.complete_admin_setup(1, 1, &[]).await.unwrap());
+        let r = db
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM local_admin", []);
+        assert!(r.is_err());
+        assert_eq!(db.admin_auth_epoch().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn admin_setup_rejects_past_expiry() {
+        let db = temp_db();
+        assert!(db.begin_admin_setup("a", "p", "S", 1).await.is_err());
+        assert_eq!(db.admin_account().await.unwrap(), None);
     }
 }

@@ -65,6 +65,7 @@ put() { # put KEY VALUE
     {print} END{if(!d) print l}' "$ENVF" >"$tmp") && mv "$tmp" "$ENVF"
 }
 rand() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }  # 48 hex chars
+rand64() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }  # 64 hex chars = BSMCP_ADMIN_SETUP_CODE
 is_placeholder() { case $1 in your-*|changeme|*://your-*) return 0;; *) return 1;; esac; }
 secret() { # secret KEY: generate only when missing (or placeholder on a fresh .env); never replace
   local cur; cur=$(get "$1")
@@ -122,6 +123,9 @@ setval BSMCP_SEMANTIC_SEARCH "$SEM"
 secret BSMCP_ENCRYPTION_KEY
 secret BSMCP_WEBHOOK_SECRET
 if [ "$DB" = postgres ]; then secret BSMCP_DB_PASSWORD; fi
+# Admin setup code: fresh installs only (an existing .env may already have an activated admin;
+# re-adding a code after the operator removed it would be wrong). Never printed.
+if [ "$FRESH" = 1 ]; then put BSMCP_ADMIN_SETUP_CODE "$(rand64)"; say "  BSMCP_ADMIN_SETUP_CODE: generated (read it from .env, use it at /admin/setup, then delete the line)"; fi
 if [ "$BACKEND" = libstack ]; then warn "the shipped compose files do not forward BSMCP_BACKEND/LIBSTACK_* to the containers: add them to the compose 'environment:' yourself."; fi
 enc=$(get BSMCP_ENCRYPTION_KEY); [ "${#enc}" -ge 32 ] || warn "BSMCP_ENCRYPTION_KEY is shorter than 32 chars: the server will refuse to start"
 

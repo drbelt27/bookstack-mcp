@@ -27,45 +27,36 @@
 | `BSMCP_SEMANTIC_SEARCH` | No | `false` | Enable semantic search tools |
 | `BSMCP_EMBEDDER_URL` | No | `http://bsmcp-embedder:8081` | Embedder HTTP endpoint |
 | `BSMCP_WEBHOOK_SECRET` | If semantic | - | BookStack webhook secret |
-| `BSMCP_ACCESS_TOKEN_TTL` | No | `86400` | Access token TTL in seconds (24h) |
+| `BSMCP_ACCESS_TOKEN_TTL` | No | `2592000` | Access token TTL in seconds (30 days) |
 | `BSMCP_REFRESH_TOKEN_TTL` | No | `7776000` | Refresh token TTL in seconds (90d) |
-| `BSMCP_BACKUP_INTERVAL` | No | - | Hours between backups (0 = disabled) |
+| `BSMCP_BACKUP_INTERVAL` | No | unset (off); `24` in `docker-compose.sqlite.yml` | Hours between SQLite backups (0 or unset = disabled). PostgreSQL is never backed up by the server. |
 | `BSMCP_BACKUP_PATH` | No | `/data/backups` | Backup directory |
 | `BSMCP_BOOKSTACK_RATE_LIMIT_PER_MIN` | No | `180` | BookStack API request budget per MCP process. This is not a shared limit across the server, embedder, worker, or replicas. |
 | `BSMCP_BOOKSTACK_PER_TOKEN_RATE_LIMIT_PER_MIN` | No | `60` | Per-credential budget in each process (initial burst: 90 requests). The Compose services all use 60 by default. |
 | `BSMCP_MAX_SESSIONS_PER_TOKEN` | No | `5` | Concurrent legacy SSE sessions allowed per API token. Raise it when one token is shared by several MCP clients on a host. Zero or unparseable values fall back to the default. |
 | `BSMCP_STRUCTURE_CACHE_TTL_SECS` | No | `60` | How long the `initialize` structure blurb is cached, per instance + API token. Without it every client connect re-enumerates the whole shelf tree (~1 API call per shelf). `0` disables caching. Tool responses are never cached, and a sweep that hit upstream errors is never cached. The cache is per process, so at N replicas expect the hit rate to divide by N. |
 | `BSMCP_TRUSTED_PROXIES` | No | unset | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted. Unset = the socket peer address is the client IP and `X-Forwarded-For` is ignored. Malformed entries stop startup. See [Login hardening](#login-hardening). |
-| `BSMCP_SETTINGS_ENABLED` | No | `true` | `false` removes `/settings` (404), the `/authorize?return_to=/settings` flow and the settings-cookie path on `/status`. Any other non-boolean value stops startup. |
+| `BSMCP_SETTINGS_ENABLED` | No | `true` | `false` removes `/settings` (404) and closes every admin route (`/admin/*`, `/status`, `/stats`, `/webhooks`, job cancel): no admin session can be issued. MCP, OAuth and search are unaffected. Any other non-boolean value stops startup. |
 | `BSMCP_UPDATE_CHECK` | No | `true` | `false` (also `0`, `off`, `no`) disables the update notice: no background task and no request. When on, the server asks `api.github.com` for the latest release of this project at most every 6 h (15 min after a failure), with a generic User-Agent and no instance data, and shows a notice banner on the admin pages when a newer version exists. Failures never affect the server. Set it to `false` on air-gapped installs. Notice only: it never updates anything. |
-| `BSMCP_ADMIN_2FA` | No | `off` | `off`, `optional` or `required`: TOTP second factor for the `/settings` login. See [Admin two-factor](#admin-two-factor-totp). Any other value stops startup. |
-| `BSMCP_SETTINGS_ALLOWED_IPS` | No | unset (everyone) | Comma-separated IPs/CIDRs allowed to reach `/settings`, the settings login flow and the `/status` cookie path (others get 403; Bearer auth on `/status` is unaffected). Malformed entries stop startup. |
+| `BSMCP_ADMIN_SETUP_CODE` | No | unset | One-time code for the first admin setup: exactly 64 lowercase hex characters from a CSPRNG (`openssl rand -hex 32`). No default. Forwarded to `bsmcp-server` only. See [Admin account and setup code](#admin-account-and-setup-code). Malformed or weak values stop startup (value never echoed). |
+| `BSMCP_ADMIN_2FA` | No | - | **Removed, ignored.** Old token-keyed 2FA rows stay in the database for rollback only and authorise nothing. See [MIGRATION.md](MIGRATION.md#from-v016x-to-the-local-admin-release). |
+| `BSMCP_SETTINGS_ALLOWED_IPS` | No | unset (everyone) | Comma-separated IPs/CIDRs allowed to reach `/settings` and the `/admin/*` setup, login and recovery pages (others get 403). Malformed entries stop startup. Behind a proxy it needs `BSMCP_TRUSTED_PROXIES`. |
 
-### Admin two-factor (TOTP)
+### Admin account and setup code
 
-`BSMCP_ADMIN_2FA=off|optional|required` (default `off`: behaviour unchanged, enrolled secrets are ignored). A malformed value stops startup without echoing it. The first factor stays the BookStack API token at `/authorize?return_to=/settings`; the second factor is checked before the settings-session cookie is issued, so a leaked API token alone no longer reaches `/settings`.
+The admin dashboard (`/settings`, `/status`, `/stats`, `/webhooks`, job cancel) has its own local account, independent of BookStack. A BookStack token or an OAuth connector never opens it: `/authorize` (including `?return_to=/settings`) issues OAuth codes only, and a Bearer token on an admin route gets 401/redirect. MCP and search work whether or not an admin exists.
 
-| Mode | Not enrolled | Enrolled |
-|------|--------------|----------|
-| `off` | normal login | normal login |
-| `optional` | normal login; opt in at `/settings/2fa` | OTP or recovery code required |
-| `required` | forced enrolment (no session until a code is confirmed) | OTP or recovery code required |
+- **State machine.** No code and no admin: `/admin/setup` shows instructions only. Code set and no admin: `/admin/setup` asks for the code, a username and a password (12+ characters, Argon2id in the database), then an authenticator QR/key; the account is `pending` and cannot sign in until the first OTP is confirmed, at which point 10 recovery codes are shown once and the code is spent. Active admin: `/admin/login` takes name + password, then an OTP or an unused recovery code.
+- **Code format and generation.** Exactly 64 lowercase hex characters from a CSPRNG: `openssl rand -hex 32`. There is no example value; the server refuses short, non-hex, uppercase or repeated-pattern values and never echoes them. `scripts/install.sh` writes one into a fresh `.env` (mode 600) and never prints it. Keep `.env` private (`chmod 600 .env`).
+- **Forwarding.** The shipped compose files pass `BSMCP_ADMIN_SETUP_CODE` to `bsmcp-server` only. Never add it to `bsmcp-embedder` or `bsmcp-worker`. Check with `docker compose --env-file .env -f docker/docker-compose.yml config | grep -B30 ADMIN_SETUP_CODE` (only the `bsmcp-server` block may match).
+- **Remove it after setup.** Delete the line from `.env`, then `docker compose up -d bsmcp-server`. While no admin exists and a code is set, the server logs an `admin_setup_open` warning (never the code). Once an admin is active the code is inert even if left in the environment; it cannot reset or add an admin.
+- **First-setup exposure.** Until the first admin is confirmed, anyone who can reach `/admin/setup` and knows the code can claim the instance. Restrict it with `BSMCP_SETTINGS_ALLOWED_IPS` (and `BSMCP_TRUSTED_PROXIES` behind a proxy) and complete the setup right after deploying. Attempts are rate-limited per IP and globally; wrong codes never reveal whether an account exists.
+- **Proxy-IP allowlist.** Behind a reverse proxy or Docker gateway the server sees the proxy address unless `BSMCP_TRUSTED_PROXIES` lists it; then `BSMCP_SETTINGS_ALLOWED_IPS` sees real client addresses. Test from an allowed and a denied address (expect 403) before relying on it. Both variables are forwarded by the shipped compose files (blank = unset).
+- **Cookie and sessions.** `__Host-bsmcp_admin`, `HttpOnly; Secure; SameSite=Strict`, 8 h, in memory (a restart signs everyone out), single server process only. Sensitive saves need an OTP within the last 5 minutes. Old `/settings` cookies from earlier versions are never accepted. A password reset, recovery or `admin reset` revokes all sessions immediately.
+- **Different `BSMCP_ENCRYPTION_KEY`.** The OTP secret cannot be decrypted: admin sign-in and `admin reset` fail closed. Keep the key with the database backup.
+- **Recovery.** See [OPERATIONS.md](OPERATIONS.md#lost-admin-password-or-authenticator).
 
-- **Admin-only:** with `optional` or `required`, a valid BookStack token that is not an admin gets "Admin only" (403) at the settings login: no pending sign-in, no enrolment, no 2FA row, no settings session. If the admin check cannot be completed (BookStack unreachable) the login is refused (503), never skipped. With `off`, behaviour is unchanged.
-- **Enrolment:** QR code plus the base32 key as text (RFC 6238: SHA-1, 6 digits, 30 s). One valid code confirms it; then 10 single-use recovery codes are shown **once**. Abandoned enrolment leaves an unconfirmed row that enforces nothing.
-- **Verification:** +-1 step of clock skew; an accepted step (and anything older) is never accepted again, so a replayed code fails. Recovery codes work once.
-- **Saving settings:** with 2FA on and the admin enrolled, `POST /settings` needs a code unless this session passed one in the last 5 minutes (the form shows the field when needed).
-- **Limits:** wrong codes count against the per-IP limiter (shared with token attempts) **and** a per-admin limiter, with the same backoff (30 s doubling to 15 min). The code step is reachable only after a valid API token, so only a token holder can burn an admin's budget, and the backoff decays on its own. A pending sign-in also dies after 5 wrong codes.
-- **At rest:** the TOTP secret is AES-256-GCM encrypted with the key derived from `BSMCP_ENCRYPTION_KEY` (same mechanism as stored tokens); recovery codes are stored only as salted SHA-256 hashes. Secrets and codes are never logged; audit events (`login_audit`, flow `settings-2fa`) record enrol, success, failure, recovery-code use and reset by IP and a short token-id hash.
-- **CSP:** the enrolment page alone adds `img-src 'self'` (the QR is served as `image/svg+xml` from `/2fa/qr`, authenticated by the pending sign-in and the same client IP, `no-store`, 404 after confirmation). No `data:` images, no inline script or style.
-- **Known limits (read these):**
-  - 2FA protects `/settings` and **cookie (browser) sessions only**. `/status` and the job-cancel routes (`/jobs/{embed,index}/:id/cancel`) also accept a valid **Bearer API token alone** (programmatic use, unchanged). A leaked API token can therefore still read `/status` and cancel jobs, with or without 2FA; it cannot reach `/settings`. Closing that would break scripted callers and is out of scope here (follow-up for #48).
-  - **First-enrolment window, in `optional` and `required`:** the first factor is the API token alone until an admin enrols. Anyone holding a stolen token who reaches an unenrolled admin first can enrol *their own* authenticator, and the real admin is then challenged for a code they do not have until the host operator runs the reset below. Enrol every admin immediately after enabling 2FA.
-  - **Identity is the hash of the token ID.** Rotating the BookStack API token (new token ID) means enrolling again; the old row is orphaned (clear it with the reset command).
-  - **Lockout trade-off:** 5 wrong codes kill the pending sign-in; then the per-admin and per-IP limiters back off 30 s, doubling to 15 min. State is in memory (resets on restart). Only someone who already holds a valid API token can reach the code step, so this can delay the real admin but not lock them out for good.
-  - The pending sign-in id travels in the `/2fa/qr?p=` URL, so reverse-proxy access logs record it. It is single-purpose, bound to the client IP, expires after 5 minutes and is useless after enrolment is confirmed; still, keep access logs private.
-
-**Lost authenticator (runbook):** on the server host, run `bsmcp-server admin-2fa reset <hash-prefix>` (in Docker: `docker exec <container> bsmcp-server admin-2fa reset <hash-prefix>`). The prefix is at least 8 hex characters of the SHA-256 of the admin's token ID: the `token_ref` field of that admin's `login_audit` log lines, or `printf %s "$TOKEN_ID" | sha256sum`. It deletes the TOTP state and recovery codes for every admin matching the prefix, directly in the database; it is not reachable over HTTP. The admin then signs in with the API token alone (`optional`) or re-enrols (`required`).
+**Legacy `BSMCP_ADMIN_2FA`.** The variable is ignored. Rows written by the old token-keyed 2FA (tables `admin_totp` and `admin_totp_recovery`) are kept untouched so a rollback to the previous version still finds them; they authorise nothing here and are not migrated. The old OTP is not reused: enrol a new authenticator during setup. The offline `bsmcp-server admin-2fa reset <hash-prefix>` still deletes those old rows.
 
 ### BookStack API request limits
 
@@ -93,8 +84,8 @@ After 5 consecutive rejected logins from one IP, that IP is blocked for 30 s, do
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `BSMCP_EMBED_TOKEN_ID` | Yes | - | BookStack API token ID for crawling |
-| `BSMCP_EMBED_TOKEN_SECRET` | Yes | - | BookStack API token secret |
+| `BSMCP_EMBED_TOKEN_ID` | No | - | BookStack API token ID for crawling (fallback to the dashboard-stored token, see below) |
+| `BSMCP_EMBED_TOKEN_SECRET` | No | - | BookStack API token secret |
 | `BSMCP_EMBED_PROVIDER` | No | `local` | Embedding backend: `local` (fastembed ONNX), `ollama`, `openai` (or OpenAI-compatible), `voyage`. See [Embedding Providers](#embedding-providers) for per-provider config. |
 | `BSMCP_EMBED_MODEL` | No | (per provider) | Model name (see [Embedding Providers](#embedding-providers)) |
 | `BSMCP_EMBED_API_KEY` | If openai | - | API key for OpenAI embedding provider |
@@ -138,15 +129,35 @@ Read when the embedder is running with `--role=worker` or `--role=both`. The wor
 |----------|----------|---------|-------------|
 | `BSMCP_BACKEND` / `BSMCP_BOOKSTACK_URL` / `BSMCP_LIBSTACK_URL` | Yes | - | Same as server — the worker and embedder walk whichever backend the server fronts |
 | `BSMCP_ENCRYPTION_KEY` | Yes | - | Must match the server's (the DB layer initializes its encryption context on every connection) |
-| `BSMCP_INDEX_TOKEN_ID` | Yes* | - | Admin BookStack API token ID for the worker. Falls back to `BSMCP_EMBED_TOKEN_ID` if unset, so single-token deployments don't have to duplicate creds. |
-| `BSMCP_INDEX_TOKEN_SECRET` | Yes* | - | Admin BookStack API token secret. Falls back to `BSMCP_EMBED_TOKEN_SECRET`. |
+| `BSMCP_INDEX_TOKEN_ID` | No | - | Admin BookStack API token ID for the worker. Falls back to `BSMCP_EMBED_TOKEN_ID` if unset, so single-token deployments don't have to duplicate creds. |
+| `BSMCP_INDEX_TOKEN_SECRET` | No | - | Admin BookStack API token secret. Falls back to `BSMCP_EMBED_TOKEN_SECRET`. |
 | `BSMCP_DB_BACKEND` | No | `sqlite` | Must match the server's (shared DB) |
 | `BSMCP_DB_PATH` | No | `/data/bookstack-mcp.db` | SQLite path |
 | `BSMCP_DATABASE_URL` | If postgres | - | PostgreSQL connection string |
 | `BSMCP_INDEX_DELTA_INTERVAL_SECONDS` | No | `300` | Cadence of the periodic delta walk. `0` = disable the delta walk (webhook-driven only). |
 | `BSMCP_INDEX_DELETION_SWEEP_SECONDS` | No | `3600` | Minimum gap between deletion sweeps run at the end of a delta walk: pages the backend no longer lists are removed from the index (needed when webhooks are not delivered). The sweep is skipped, with a warning, if the listing is incomplete, empty, or would remove more than 20% of the index (above 10 pages). `0` = disable. |
 
-\* Required, but the fallback to `BSMCP_EMBED_TOKEN_*` covers most setups.
+One token source is needed for indexing: dashboard, `BSMCP_INDEX_TOKEN_*` or `BSMCP_EMBED_TOKEN_*`; without any, indexing waits.
+
+### Reranker from the dashboard
+
+Admins can set the reranker provider (`none`, `local`, `voyage`, `openai`), model, API URL and a write-only API key in `/settings` (same admin session, Origin and recent-OTP gates as every other field). The key is stored AES-GCM encrypted (`BSMCP_ENCRYPTION_KEY`) and never shown again. The dashboard value wins over `BSMCP_RERANK_*`; with nothing saved, the environment applies. `local` needs no key; `voyage` needs a key; `openai` needs key, model and API URL.
+
+- **Restart required.** The embedder builds the provider once at startup; a saved change takes effect only after an embedder restart (no hot swap).
+- Changing the provider or the API scheme/host/port removes the stored key unless a new one is entered in the same save.
+- If the stored config cannot be read or decrypted (e.g. wrong `BSMCP_ENCRYPTION_KEY`), the embedder logs `rerank_config_unreadable_reranker_disabled` and runs with reranking OFF; it does not fall back to the environment. Save the config again to recover.
+- A blank provider in the form means "no change"; the dashboard cannot revert to env-only once saved (choose `none` to disable).
+
+### BookStack indexing token from the dashboard
+
+An admin can store the BookStack token pair used by the embedder and the index worker at `/settings` ("BookStack indexing token"), instead of putting it in `.env`.
+
+- Write-only: ID and secret are encrypted (AES-GCM, `BSMCP_ENCRYPTION_KEY`) in the database, never shown, logged or returned by `/health`. Both fields are replaced together; a tick box removes the pair. Saving needs the admin session, same origin and a recent OTP, like every other `/settings` change.
+- Precedence: dashboard value, then `BSMCP_INDEX_TOKEN_*` / `BSMCP_EMBED_TOKEN_*`.
+- No token anywhere: the embedder and worker stay up and wait (`embedder_waiting_for_bookstack_credentials`, `indexworker_waiting_for_bookstack_credentials` in the log); `/health` is HTTP liveness only and does not mean "can index". The next job starts once a token is saved.
+- Read before every job (embed jobs claimed by the embedder, index jobs claimed by the worker). A new token applies from the next job; a running job finishes with the token it started with.
+- If a stored pair cannot be decrypted (wrong `BSMCP_ENCRYPTION_KEY`), no job is claimed and the environment value is NOT used; the settings page says "unreadable". Fix the key or save the token again.
+- Not exercised against a real BookStack or PostgreSQL runtime in this change (Docker unavailable); the PostgreSQL test is `#[ignore]` and needs `BSMCP_TEST_POSTGRES_URL`.
 
 #### Job Lifecycle Variables
 

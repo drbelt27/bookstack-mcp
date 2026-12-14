@@ -50,6 +50,32 @@ impl std::fmt::Debug for AdminTotp {
     }
 }
 
+/// The single local admin account (admin bootstrap). `active == false` is a
+/// `pending` row: never a login identity. `secret_b32` is plaintext here (the
+/// db layer encrypts it at rest); `auth_epoch` is bumped on every state change
+/// that must revoke sessions. Debug prints neither secret nor hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdminAccount {
+    pub name: String,
+    pub password_phc: String,
+    pub secret_b32: String,
+    pub active: bool,
+    pub last_used_step: i64,
+    pub auth_epoch: i64,
+    /// Pending rows only: unix time after which a new setup may replace it.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for AdminAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminAccount")
+            .field("name", &self.name)
+            .field("active", &self.active)
+            .field("auth_epoch", &self.auth_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Named scope cut, addressable by name from `semantic_search`'s `scopes`
 /// array. Same explicit-ID shape as the inline scope filter; the resolver
 /// just unions matching entries from `GlobalSettings::kb_scopes` into the
@@ -252,6 +278,97 @@ impl EmbedSettings {
     }
     pub fn effective_delay_ms(&self, env_default: u64) -> u64 {
         self.delay_ms.unwrap_or(env_default)
+    }
+}
+
+/// Reranker provider config (dashboard > env). The provider object is built
+/// once at embedder start, so a change needs an embedder restart. The key lives
+/// in its own encrypted column (`#[serde(skip)]`), is write-only in the UI and
+/// is redacted from `Debug`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RerankConfig {
+    /// `none` | `local` | `voyage` | `openai`.
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(skip)]
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for RerankConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RerankConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_url", &self.api_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Every local reranker model name the embedder accepts (aliases included).
+/// The embedder's `resolve_reranker` must map each of these (test-enforced).
+pub const LOCAL_RERANK_MODELS: &[&str] = &[
+    "BAAI/bge-reranker-base",
+    "bge-reranker-base",
+    "BAAI/bge-reranker-v2-m3",
+    "rozgo/bge-reranker-v2-m3",
+    "bge-reranker-v2-m3",
+    "jinaai/jina-reranker-v1-turbo-en",
+    "jina-reranker-v1-turbo-en",
+    "jinaai/jina-reranker-v2-base-multilingual",
+    "jina-reranker-v2-base-multilingual",
+];
+
+impl RerankConfig {
+    /// Same completeness rules the embedder enforces at startup.
+    pub fn validate(&self) -> Result<(), String> {
+        let external = matches!(self.provider.as_str(), "voyage" | "openai");
+        match self.provider.as_str() {
+            "none" | "local" | "voyage" | "openai" => {}
+            _ => return Err("Reranker provider must be none, local, voyage or openai.".into()),
+        }
+        if let Some(m) = &self.model {
+            if m.is_empty() || m.len() > 256 || m.chars().any(|c| c.is_control()) {
+                return Err("Reranker model must be 1-256 printable characters.".into());
+            }
+        }
+        if self.provider == "local" {
+            if let Some(m) = &self.model {
+                if !LOCAL_RERANK_MODELS.contains(&m.as_str()) {
+                    return Err(format!(
+                        "Unknown local reranker model. Supported: {}.",
+                        LOCAL_RERANK_MODELS.join(", ")
+                    ));
+                }
+            }
+        }
+        EmbedSettings {
+            api_url: self.api_url.clone(),
+            ..Default::default()
+        }
+        .validate()?;
+        if let Some(k) = &self.api_key {
+            validate_embed_api_key(k)?;
+        }
+        if external && self.api_key.is_none() {
+            return Err("This reranker provider needs an API key: enter a replacement key, or switch the provider to local or none.".into());
+        }
+        if self.provider == "openai" && (self.model.is_none() || self.api_url.is_none()) {
+            return Err("The openai reranker provider needs a model and an API URL.".into());
+        }
+        Ok(())
+    }
+
+    /// Scheme + host + port of the API URL; a stored key must not follow a change of this.
+    pub fn api_origin(&self) -> Option<String> {
+        EmbedSettings {
+            api_url: self.api_url.clone(),
+            ..Default::default()
+        }
+        .api_origin()
     }
 }
 

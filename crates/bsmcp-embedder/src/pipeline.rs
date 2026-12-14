@@ -157,6 +157,17 @@ impl EmbedModel {
     }
 }
 
+#[cfg(test)]
+mod rerank_names_tests {
+    #[test]
+    fn every_shared_local_rerank_name_resolves() {
+        for n in bsmcp_common::settings::LOCAL_RERANK_MODELS {
+            assert!(super::resolve_reranker(n).is_some(), "{n}");
+        }
+        assert!(super::resolve_reranker("typo/model").is_none());
+    }
+}
+
 /// Resolve a reranker model name to its fastembed enum variant.
 fn resolve_reranker(name: &str) -> Option<RerankerModel> {
     match name {
@@ -184,10 +195,8 @@ impl RerankModel {
     pub fn new(model_name: &str, cache_dir: &str) -> Result<Self, String> {
         let reranker = resolve_reranker(model_name).ok_or_else(|| {
             format!(
-                "Unknown reranker model: {model_name}. Supported: \
-                 BAAI/bge-reranker-base, BAAI/bge-reranker-v2-m3, \
-                 jinaai/jina-reranker-v1-turbo-en, \
-                 jinaai/jina-reranker-v2-base-multilingual"
+                "Unknown reranker model: {model_name}. Supported: {}",
+                bsmcp_common::settings::LOCAL_RERANK_MODELS.join(", ")
             )
         })?;
 
