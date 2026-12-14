@@ -126,8 +126,8 @@ pub(crate) fn new_recovery_codes() -> Vec<String> {
 /// Salted SHA-256. The salt is per admin per enrolment (stored beside the
 /// hashes) so the lookup stays a plain atomic DELETE; the codes carry 80 bits,
 /// which makes a slow KDF unnecessary against offline guessing.
-pub(crate) fn recovery_hash(salt: &str, code: &str) -> String {
-    let d = Sha256::digest(format!("{salt}:{}", normalize_code(code)).as_bytes());
+pub(crate) fn recovery_hash(domain: &str, code: &str) -> String {
+    let d = Sha256::digest(format!("{domain}:{}", normalize_code(code)).as_bytes());
     format!("{d:x}")
 }
 

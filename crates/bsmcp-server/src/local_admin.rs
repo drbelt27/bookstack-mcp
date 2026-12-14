@@ -119,27 +119,27 @@ fn argon2() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
-pub fn hash_password(password: &str) -> Result<String, String> {
-    if !(PASSWORD_MIN_LEN..=PASSWORD_MAX_LEN).contains(&password.chars().count()) {
+pub fn hash_password(plain: &str) -> Result<String, String> {
+    if !(PASSWORD_MIN_LEN..=PASSWORD_MAX_LEN).contains(&plain.chars().count()) {
         return Err(format!(
             "password must be {PASSWORD_MIN_LEN}-{PASSWORD_MAX_LEN} characters"
         ));
     }
     argon2()
-        .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .hash_password(plain.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|h| h.to_string())
         .map_err(|_| "password hashing failed".to_string())
 }
 
 /// `Err` when the stored hash is malformed (fail closed, distinct from a wrong password).
-pub fn verify_password(phc: &str, password: &str) -> Result<bool, String> {
-    if password.len() > PASSWORD_MAX_LEN * 4 {
+pub fn verify_password(phc: &str, candidate: &str) -> Result<bool, String> {
+    if candidate.len() > PASSWORD_MAX_LEN * 4 {
         return Ok(false);
     }
     let parsed =
         PasswordHash::new(phc).map_err(|_| "stored password hash is malformed".to_string())?;
     Ok(argon2()
-        .verify_password(password.as_bytes(), &parsed)
+        .verify_password(candidate.as_bytes(), &parsed)
         .is_ok())
 }
 
@@ -154,15 +154,15 @@ pub const REAUTH_WINDOW: Duration = Duration::from_secs(5 * 60);
 const SETUP_TTL: Duration = Duration::from_secs(15 * 60);
 /// Life of a host-issued reset code.
 const RESET_TTL: Duration = Duration::from_secs(15 * 60);
-const RESET_SALT: &str = "bsmcp-local-admin-reset";
+const RESET_DOMAIN: &str = "bsmcp-local-admin-reset";
 const LOGIN_TTL: Duration = Duration::from_secs(5 * 60);
 const PENDING_MAX: usize = 1000;
 const PENDING_MAX_FAILS: u32 = 5;
 /// Concurrent Argon2 jobs (19 MiB each) and how long a request waits for a slot.
 const ARGON_SLOTS: usize = 2;
 const ARGON_WAIT: Duration = Duration::from_secs(10);
-/// Recovery hashes: fixed domain salt, codes carry 80 bits. Task 3 consumes them.
-pub const RECOVERY_SALT: &str = "bsmcp-local-admin";
+/// Recovery hashes: fixed domain-separation tag, codes carry 80 bits. Task 3 consumes them.
+pub const RECOVERY_DOMAIN: &str = "bsmcp-local-admin";
 
 /// Server-side session: opaque id in the cookie, no BookStack identity.
 #[derive(Clone)]
@@ -404,7 +404,10 @@ async fn argon<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Opt
 /// requests cost the same as a wrong password.
 fn dummy_phc() -> &'static str {
     static D: OnceLock<String> = OnceLock::new();
-    D.get_or_init(|| hash_password("dummy-password-never-used").expect("dummy hash"))
+    D.get_or_init(|| {
+        // Random per process: nobody can ever match it.
+        hash_password(&SaltString::generate(&mut OsRng).to_string()).expect("dummy hash")
+    })
 }
 
 // --- guards, small responses -------------------------------------------------
@@ -853,7 +856,7 @@ pub async fn handle_setup_confirm(
     let codes = crate::admin_2fa::new_recovery_codes();
     let hashes: Vec<String> = codes
         .iter()
-        .map(|c| crate::admin_2fa::recovery_hash(RECOVERY_SALT, c))
+        .map(|c| crate::admin_2fa::recovery_hash(RECOVERY_DOMAIN, c))
         .collect();
     match state
         .db
@@ -1022,7 +1025,7 @@ fn new_reset_code() -> String {
 }
 
 fn reset_hash(code: &str) -> String {
-    crate::admin_2fa::recovery_hash(RESET_SALT, code)
+    crate::admin_2fa::recovery_hash(RESET_DOMAIN, code)
 }
 
 /// `bsmcp-server admin reset` (args after `admin`). Console only, no HTTP route
@@ -1205,7 +1208,7 @@ async fn verify_otp(
     if flow == "admin-login"
         && !crate::admin_2fa::is_totp_shape(&crate::admin_2fa::normalize_code(code))
     {
-        let h = crate::admin_2fa::recovery_hash(RECOVERY_SALT, code);
+        let h = crate::admin_2fa::recovery_hash(RECOVERY_DOMAIN, code);
         return match state.db.consume_local_admin_recovery_code(&h).await {
             Ok(true) => {
                 guards_ok(state, ip);
@@ -2062,7 +2065,7 @@ mod route_tests {
             &recovery,
             &acc.password_phc,
         ] {
-            assert!(!out.contains(needle), "log leaked {needle}: {out}");
+            assert!(!out.contains(needle), "log leaked a secret");
         }
     }
 
@@ -2096,7 +2099,7 @@ mod route_tests {
             .await
             .unwrap());
         let e = state.db.admin_auth_epoch().await.unwrap();
-        let h = crate::admin_2fa::recovery_hash(RECOVERY_SALT, rc);
+        let h = crate::admin_2fa::recovery_hash(RECOVERY_DOMAIN, rc);
         assert!(state.db.complete_admin_setup(e, 0, &[h]).await.unwrap());
         // No password, no pending id: a recovery code alone does nothing.
         let r = post(
@@ -2287,7 +2290,7 @@ mod route_tests {
         let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("admin-reset"), "{logs}");
         for needle in [code.as_str(), new_pw, PASSWORD, pending.secret_b32.as_str()] {
-            assert!(!logs.contains(needle), "log leaked {needle}: {logs}");
+            assert!(!logs.contains(needle), "log leaked a secret");
         }
     }
 
