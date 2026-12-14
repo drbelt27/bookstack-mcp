@@ -4,7 +4,7 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
-## 0.17.0 — unreleased
+## 0.17.0 — 2026-12-14
 
 Admin hardening, dashboard and local admin account (breaking for the dashboard). See [From v0.16.x to v0.17.0](docs/MIGRATION.md#from-v016x-to-v0170).
 
@@ -20,7 +20,7 @@ Admin hardening, dashboard and local admin account (breaking for the dashboard).
 - The compose files also forward `BSMCP_UPDATE_CHECK`, `BSMCP_ALLOWED_ORIGINS`, `BSMCP_MAX_SESSIONS_PER_TOKEN`, `BSMCP_STRUCTURE_CACHE_TTL_SECS` and `BSMCP_INDEX_DELETION_SWEEP_SECONDS`.
 - Embedder API URL and key changed in the UI take effect only after an embedder restart.
 - The SQLite to PostgreSQL migrator does not copy refresh tokens, global settings, admin account state, index jobs or index metadata.
-- Not yet tested: existing-volume upgrades on real SQLite and PostgreSQL volumes, and the PostgreSQL runtime. Embedder and worker credentials still come from their environment.
+- Verified before release with images built from this version on a synthetic BookStack: in-place upgrades from 0.16.1 on SQLite and PostgreSQL volumes, setup, OTP and recovery login, host reset, admin-route gating, UI-saved index token and rerank key. Embedder and worker credentials from the environment are still used when none is saved in the UI.
 
 ## 0.16.1 — 2026-12-01
 
