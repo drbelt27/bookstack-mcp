@@ -16,8 +16,6 @@ use bsmcp_common::db::IndexDb;
 
 use crate::admin_ui::{esc, notice, page, redirect, respond, Features};
 use crate::sse::AppState;
-use crate::status_system::{caller_credentials, is_admin};
-use crate::{admin_ui, settings_ui};
 
 /// No accepted webhook for this long (but some in the past) means "stale".
 pub const STALE_AFTER_SECS: i64 = 7 * 86_400;
@@ -351,8 +349,8 @@ pub fn render_body(s: &Snapshot, public_url: Option<&str>, last_test: Option<&st
 
 async fn gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let feat = Features::of(state);
-    if caller_credentials(state, headers).await.is_none() {
-        return Some(admin_ui::unauthorized(feat));
+    if let Err(r) = crate::local_admin::admin_gate(state, headers).await {
+        return Some(r);
     }
     if !feat.webhooks {
         return Some(notice(
@@ -361,9 +359,6 @@ async fn gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
             "Not applicable",
             "<p>Webhooks apply to the BookStack backend with semantic search enabled.</p>",
         ));
-    }
-    if !is_admin(state, headers).await {
-        return Some(admin_ui::forbidden(feat));
     }
     None
 }
@@ -403,8 +398,7 @@ pub async fn handle_self_test(State(state): State<AppState>, headers: HeaderMap)
     static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static LAST_RUN: AtomicI64 = AtomicI64::new(0);
     let feat = Features::of(&state);
-    let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if let Some(r) = admin_ui::mutation_gate(false, cookie_ok, &headers, &state.known_urls, feat) {
+    if let Err(r) = crate::local_admin::admin_mutation_gate(&state, &headers).await {
         return r;
     }
     if let Some(r) = gate(&state, &headers).await {
@@ -706,23 +700,11 @@ mod tests {
         db: Arc<bsmcp_db_sqlite::SqliteDb>,
     }
 
-    /// Real `status_routes` + `/webhooks/bookstack` on one listener. The fake
-    /// BookStack answers `/api/users` 200 (admin) or 403 (not admin).
-    async fn env(kind: BackendKind, admin: bool, token: &str, known: Vec<String>) -> Env {
-        let bs = axum::Router::new().route(
-            "/api/users",
-            axum::routing::get(move || async move {
-                if admin {
-                    (StatusCode::OK, "{\"data\":[]}")
-                } else {
-                    (StatusCode::FORBIDDEN, "{}")
-                }
-            }),
-        );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bs_url = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, bs).await.unwrap() });
-
+    /// Real `status_routes` + `/webhooks/bookstack` on one listener. `admin`
+    /// decides whether the returned cookie is a valid local-admin session or
+    /// a Bearer-style credential that must never count.
+    async fn env(kind: BackendKind, admin: bool, _token: &str, known: Vec<String>) -> Env {
+        let bs_url = "http://127.0.0.1:1".to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
@@ -750,8 +732,11 @@ mod tests {
             Arc::new(bsmcp_common::time::TimezoneConfig::from_env()),
             5,
         );
-        let sid =
-            settings_ui::issue_settings_session(&state.settings_sessions, token, "s", false).await;
+        let cookie = if admin {
+            crate::local_admin::testkit::login(&state).await.0
+        } else {
+            "bsmcp_settings_session=legacy".to_string()
+        };
         let app = crate::status_routes(&state)
             .route(
                 "/webhooks/bookstack",
@@ -766,11 +751,7 @@ mod tests {
             .await
             .unwrap()
         });
-        Env {
-            base,
-            cookie: format!("{}={sid}", settings_ui::SETTINGS_COOKIE_NAME),
-            db,
-        }
+        Env { base, cookie, db }
     }
 
     async fn req(
@@ -831,7 +812,7 @@ mod tests {
     #[tokio::test]
     async fn page_and_self_test_are_admin_only_and_csrf_gated() {
         let known = vec!["https://127.0.0.1:1".to_string()];
-        // Not an admin: the page and the POST are refused.
+        // No admin session (legacy cookie only): the page and the POST are refused.
         let e = env(BackendKind::BookStack, false, "tok-na", known.clone()).await;
         let (st, _) = req(
             reqwest::Method::GET,
@@ -840,7 +821,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st, 403);
+        assert_eq!(st, 401);
         let (st, _) = req(
             reqwest::Method::POST,
             format!("{}/webhooks/test", e.base),
@@ -848,7 +829,7 @@ mod tests {
             Some(&e.base),
         )
         .await;
-        assert_eq!(st, 403);
+        assert_eq!(st, 401);
         // Anonymous.
         let (st, _) = req(
             reqwest::Method::GET,

@@ -4,6 +4,24 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
+## 0.17.0 — unreleased
+
+Admin hardening, dashboard and local admin account (breaking for the dashboard). See [From v0.16.x to v0.17.0](docs/MIGRATION.md#from-v016x-to-v0170).
+
+- The admin dashboard (`/settings`, `/status`, `/stats`, `/webhooks`, job cancel) now uses a local account: first setup with `BSMCP_ADMIN_SETUP_CODE` (64 lowercase hex, CSPRNG), password, authenticator and 10 recovery codes; later logins use name, password and OTP or a recovery code. Host-only recovery: `bsmcp-server admin reset`.
+- A BookStack Bearer token, an OAuth connector login or an old `/settings` cookie no longer gives any admin access. `/authorize?return_to=/settings` is plain OAuth. Scripts that called `/status` or the job-cancel routes with a Bearer token now get 401.
+- `BSMCP_ADMIN_2FA` is removed and ignored; old 2FA rows are kept for rollback only. The compose files forward `BSMCP_ADMIN_SETUP_CODE`, `BSMCP_TRUSTED_PROXIES`, `BSMCP_SETTINGS_ENABLED` and `BSMCP_SETTINGS_ALLOWED_IPS` to `bsmcp-server` only. `scripts/install.sh` generates the code for fresh installs.
+- Schema changes apply to the same database at startup; no data is removed. Upgrades must update the compose files, not only the image.
+- Fix `BSMCP_EMBED_BATCH_SIZE` being ignored by the embedder (issue #41) and split paragraphs longer than the chunk limit (issue #43).
+- Harden `/authorize` and `/settings`: per-IP login rate limit with backoff, `BSMCP_TRUSTED_PROXIES`, `BSMCP_SETTINGS_ENABLED`, `BSMCP_SETTINGS_ALLOWED_IPS` and secret-free login audit events.
+- Add the admin dashboard shell (navigation, strict CSP, one stylesheet), the Statistics page `/stats` and the webhook health page `/webhooks`.
+- Manage embedder batch size, delay, API URL and API key from `/settings`; the BookStack index token and rerank provider key are also stored encrypted from the UI and take precedence over environment values.
+- Show a notice in the admin pages when a newer GitHub release exists (one anonymous `GET` to `api.github.com` every 6 hours; `BSMCP_UPDATE_CHECK=false` disables it).
+- The compose files also forward `BSMCP_UPDATE_CHECK`, `BSMCP_ALLOWED_ORIGINS`, `BSMCP_MAX_SESSIONS_PER_TOKEN`, `BSMCP_STRUCTURE_CACHE_TTL_SECS` and `BSMCP_INDEX_DELETION_SWEEP_SECONDS`.
+- Embedder API URL and key changed in the UI take effect only after an embedder restart.
+- The SQLite to PostgreSQL migrator does not copy refresh tokens, global settings, admin account state, index jobs or index metadata.
+- Not yet tested: existing-volume upgrades on real SQLite and PostgreSQL volumes, and the PostgreSQL runtime. Embedder and worker credentials still come from their environment.
+
 ## 0.16.1 — 2026-12-01
 
 - Clarify six MCP mutation tool descriptions: effects, return values, when to use related tools, permission-change risks, and LibStack limitations. Tool names, schemas, count and execution are unchanged (PR [#39](https://github.com/drbelt27/bookstack-mcp/pull/39)).

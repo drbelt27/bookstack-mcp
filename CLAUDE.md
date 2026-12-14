@@ -53,10 +53,11 @@ crates/
     src/stats.rs         Admin /stats page + in-memory 24h hourly search counters
                          (numbers only, reset on restart)
     src/status_ui.rs     /status body (summary + job tables)
-    src/settings_ui.rs   Browser-based /settings form (token-gated via cookie)
-    src/admin_2fa.rs     TOTP second factor for the /settings login (BSMCP_ADMIN_2FA):
-                         RFC 6238, enrolment + QR, recovery codes, pending logins,
-                         POST /settings re-auth, `admin-2fa reset` offline CLI
+    src/settings_ui.rs   Browser-based /settings form (local-admin cookie)
+    src/local_admin.rs   Local admin account: setup (BSMCP_ADMIN_SETUP_CODE), Argon2id
+                         login, OTP/recovery, sessions + DB epoch, admin_gate,
+                         `admin reset` host-only CLI
+    src/admin_2fa.rs     TOTP/base32/recovery/QR primitives + legacy `admin-2fa reset` CLI
     src/login_guard.rs   Per-IP login rate limit + backoff, client-IP resolution
                          (BSMCP_TRUSTED_PROXIES), /settings kill switch + allowlist,
                          secret-free login audit events
@@ -150,7 +151,7 @@ All prefixed `BSMCP_`. See `.env.example` for full list. Key ones:
 
 ## Settings UI (`/settings`)
 
-Browser-based admin config page. Token-gated via the `/authorize` form — when `?return_to=/settings` is set, the server validates the BookStack API token and issues a settings-session cookie (HttpOnly, 8h TTL, in-memory store) instead of running the full OAuth code dance.
+Browser-based admin config page. Gated by the local admin account (`/admin/setup` with `BSMCP_ADMIN_SETUP_CODE`, then `/admin/login`: password + OTP); cookie `__Host-bsmcp_admin`, 8h, in-memory with a DB epoch. A BookStack token never grants admin access; `/authorize` never issues a settings cookie. Upgrade steps: docs/MIGRATION.md.
 
 The page is admin-only — non-admin saves silently drop every field. Surfaces only the precision-cascade pool multipliers + named-scopes (`kb_scopes_json`) map from issue #80. There is no global indexed-shelves cut: the worker walks every visible shelf on every full walk (issue #122), and per-call scoping via `semantic_search`'s `shelf_ids` / `book_ids` / `chapter_ids` / `page_ids` / `scopes` params (issue #80) is the only scope surface. The v0.12.x `hive_shelf_id` + `user_journals_shelf_id` config and the v0.13.0-RC `indexed_shelves` interim are both gone.
 
@@ -160,7 +161,7 @@ There is no MCP write path for global settings — they must be configured via `
 
 ## Auth-gated `/status`
 
-The semantic-search status page accepts either a Bearer token (programmatic) or a settings-session cookie (browser). Unauthenticated requests get a 401 with a link to `/settings`.
+The status page (and `/stats`, `/webhooks`, job-cancel routes) requires the local admin session cookie; Bearer tokens are refused. Unauthenticated requests get a 401 with a link to `/admin/login`.
 
 ## Implemented Tools (59 BookStack + 3 semantic = 62; +3 collection tools on LibStack)
 

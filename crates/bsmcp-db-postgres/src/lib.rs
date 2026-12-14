@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use bsmcp_common::config::{access_token_ttl, refresh_token_ttl};
 use bsmcp_common::db::{DbBackend, IndexDb, SemanticDb};
 use bsmcp_common::index::*;
-use bsmcp_common::settings::{AdminTotp, GlobalSettings};
+use bsmcp_common::settings::{AdminAccount, AdminTotp, GlobalSettings, RerankConfig};
 use bsmcp_common::types::*;
 
 const BASE64: base64::engine::general_purpose::GeneralPurpose =
@@ -88,7 +88,12 @@ impl PostgresDb {
                 /* Issue #48 — embedder overrides (JSON) and the provider API
                    key (AES-GCM, same key as the token tables). */
                 embed_settings_json TEXT,
-                embed_api_key_enc TEXT
+                embed_api_key_enc TEXT,
+                /* BookStack indexing token pair (AES-GCM), written together. */
+                index_token_id_enc TEXT,
+                index_token_secret_enc TEXT,
+                rerank_config_json TEXT,
+                rerank_api_key_enc TEXT
                 /* Issue #122 — the v0.13.0-RC `indexed_shelves_json` column
                    (and the v0.12.x `hive_shelf_id` + `user_journals_shelf_id`
                    columns it replaced) are dropped via the migration block
@@ -142,6 +147,19 @@ impl PostgresDb {
         ] {
             sqlx::query(sql).execute(&pool).await.ok();
         }
+        for col in [
+            "index_token_id_enc",
+            "index_token_secret_enc",
+            "rerank_config_json",
+            "rerank_api_key_enc",
+        ] {
+            sqlx::query(&format!(
+                "ALTER TABLE global_settings ADD COLUMN IF NOT EXISTS {col} TEXT"
+            ))
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("credential column migration: {e}"))?;
+        }
 
         sqlx::query("INSERT INTO global_settings (id, updated_at) VALUES (1, 0) ON CONFLICT (id) DO NOTHING")
             .execute(&pool).await.ok();
@@ -168,6 +186,55 @@ impl PostgresDb {
                     PRIMARY KEY (token_hash, code_hash)
                 )",
                 "admin_totp_recovery",
+            ),
+            // Admin bootstrap — the one local admin; id pinned to 1 so a second
+            // row is impossible. Only state = 'active' authenticates.
+            (
+                "CREATE TABLE IF NOT EXISTS local_admin (
+                    id SMALLINT PRIMARY KEY CHECK (id = 1),
+                    name TEXT NOT NULL,
+                    password_phc TEXT NOT NULL,
+                    secret_enc TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending', 'active')),
+                    last_used_step BIGINT NOT NULL DEFAULT 0,
+                    auth_epoch BIGINT NOT NULL DEFAULT 1,
+                    expires_at BIGINT NOT NULL DEFAULT 0,
+                    updated_at BIGINT NOT NULL DEFAULT 0
+                )",
+                "local_admin",
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS local_admin_recovery (
+                    code_hash TEXT PRIMARY KEY
+                )",
+                "local_admin_recovery",
+            ),
+            // Host-issued reset code (hash only); row present = account went
+            // through a reset, code_hash is blanked when redeemed.
+            (
+                "CREATE TABLE IF NOT EXISTS local_admin_reset (
+                    id SMALLINT PRIMARY KEY CHECK (id = 1),
+                    code_hash TEXT NOT NULL,
+                    expires_at BIGINT NOT NULL
+                )",
+                "local_admin_reset",
+            ),
+            // auth_epoch must stay monotonic or revoked sessions revive: a reset
+            // has to UPDATE the row, never delete it.
+            (
+                "CREATE OR REPLACE FUNCTION local_admin_no_delete() RETURNS trigger AS $$
+                 BEGIN RAISE EXCEPTION 'local_admin row must not be deleted'; END
+                 $$ LANGUAGE plpgsql",
+                "local_admin_no_delete function",
+            ),
+            (
+                "DROP TRIGGER IF EXISTS local_admin_no_delete ON local_admin",
+                "local_admin_no_delete drop",
+            ),
+            (
+                "CREATE TRIGGER local_admin_no_delete BEFORE DELETE ON local_admin
+                 FOR EACH ROW EXECUTE FUNCTION local_admin_no_delete()",
+                "local_admin_no_delete trigger",
             ),
         ] {
             sqlx::query(sql)
@@ -620,6 +687,243 @@ impl DbBackend for PostgresDb {
         Ok(n > 0)
     }
 
+    async fn admin_account(&self) -> Result<Option<AdminAccount>, String> {
+        let row = sqlx::query(
+            "SELECT name, password_phc, secret_enc, state, last_used_step, auth_epoch, expires_at
+             FROM local_admin WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("admin_account: {e}"))?;
+        row.map(|r| {
+            let enc: String = r.get("secret_enc");
+            let secret_b32 = self
+                .decrypt(&enc)
+                .ok_or_else(|| "admin_account: stored secret cannot be decrypted".to_string())?;
+            let state: String = r.get("state");
+            Ok(AdminAccount {
+                name: r.get("name"),
+                password_phc: r.get("password_phc"),
+                secret_b32,
+                active: state == "active",
+                last_used_step: r.get("last_used_step"),
+                auth_epoch: r.get("auth_epoch"),
+                expires_at: r.get("expires_at"),
+            })
+        })
+        .transpose()
+    }
+
+    async fn begin_admin_setup(
+        &self,
+        name: &str,
+        password_phc: &str,
+        secret_b32: &str,
+        expires_at: i64,
+    ) -> Result<bool, String> {
+        let now = Self::now_secs();
+        if expires_at <= now {
+            return Err("begin_admin_setup: expires_at must be in the future".into());
+        }
+        let n = sqlx::query(
+            "INSERT INTO local_admin (id, name, password_phc, secret_enc, state, expires_at, updated_at)
+             VALUES (1, $1, $2, $3, 'pending', $4, $5)
+             ON CONFLICT (id) DO UPDATE
+               SET name = EXCLUDED.name, password_phc = EXCLUDED.password_phc,
+                   secret_enc = EXCLUDED.secret_enc, expires_at = EXCLUDED.expires_at,
+                   last_used_step = 0, auth_epoch = local_admin.auth_epoch + 1,
+                   updated_at = EXCLUDED.updated_at
+               WHERE local_admin.state = 'pending' AND local_admin.expires_at <= $5
+                 AND NOT EXISTS (SELECT 1 FROM local_admin_reset)",
+        )
+        .bind(name)
+        .bind(password_phc)
+        .bind(self.encrypt(secret_b32))
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("begin_admin_setup: {e}"))?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn complete_admin_setup(
+        &self,
+        expected_epoch: i64,
+        totp_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<bool, String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("complete_admin_setup: {e}"))?;
+        let n = sqlx::query(
+            "UPDATE local_admin SET state = 'active', last_used_step = $2,
+                auth_epoch = auth_epoch + 1, expires_at = 0, updated_at = $3
+             WHERE id = 1 AND state = 'pending' AND auth_epoch = $1 AND expires_at > $3",
+        )
+        .bind(expected_epoch)
+        .bind(totp_step)
+        .bind(Self::now_secs())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("complete_admin_setup: {e}"))?
+        .rows_affected();
+        if n == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM local_admin_recovery")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("complete_admin_setup: {e}"))?;
+        sqlx::query("DELETE FROM local_admin_reset")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("complete_admin_setup: {e}"))?;
+        for c in recovery_hashes {
+            sqlx::query(
+                "INSERT INTO local_admin_recovery (code_hash) VALUES ($1) ON CONFLICT DO NOTHING",
+            )
+            .bind(c)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("complete_admin_setup: {e}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("complete_admin_setup: {e}"))?;
+        Ok(true)
+    }
+
+    async fn admin_auth_epoch(&self) -> Result<i64, String> {
+        sqlx::query_scalar::<_, i64>("SELECT auth_epoch FROM local_admin WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map(|o| o.unwrap_or(0))
+            .map_err(|e| format!("admin_auth_epoch: {e}"))
+    }
+
+    async fn advance_admin_step(&self, step: i64) -> Result<bool, String> {
+        let n = sqlx::query(
+            "UPDATE local_admin SET last_used_step = $1
+             WHERE id = 1 AND state = 'active' AND last_used_step < $1",
+        )
+        .bind(step)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("advance_admin_step: {e}"))?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn consume_local_admin_recovery_code(&self, code_hash: &str) -> Result<bool, String> {
+        let n = sqlx::query("DELETE FROM local_admin_recovery WHERE code_hash = $1")
+            .bind(code_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("consume_local_admin_recovery_code: {e}"))?
+            .rows_affected();
+        Ok(n > 0)
+    }
+
+    async fn reset_local_admin_with_code(
+        &self,
+        code_hash: &str,
+        expires_at: i64,
+    ) -> Result<i64, String> {
+        let now = Self::now_secs();
+        if code_hash.is_empty() || expires_at <= now {
+            return Err("reset_local_admin_with_code: bad hash or expiry".into());
+        }
+        // Wrong BSMCP_ENCRYPTION_KEY: the stored secret cannot be decrypted, so refuse
+        // before touching anything (admin_account is Err in that case).
+        if self.admin_account().await?.is_none() {
+            return Err("no activated admin account to reset".to_string());
+        }
+        let e = |e: sqlx::Error| format!("reset_local_admin_with_code: {e}");
+        let mut tx = self.pool.begin().await.map_err(e)?;
+        let epoch: Option<i64> = sqlx::query_scalar(
+            "UPDATE local_admin SET state = 'active', password_phc = '', secret_enc = $1,
+                last_used_step = 0, auth_epoch = auth_epoch + 1, expires_at = 0, updated_at = $2
+             WHERE id = 1 AND (state = 'active' OR EXISTS (SELECT 1 FROM local_admin_reset))
+             RETURNING auth_epoch",
+        )
+        .bind(self.encrypt(""))
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(e)?;
+        let Some(epoch) = epoch else {
+            return Err("no activated admin account to reset".to_string());
+        };
+        sqlx::query("DELETE FROM local_admin_recovery")
+            .execute(&mut *tx)
+            .await
+            .map_err(e)?;
+        sqlx::query(
+            "INSERT INTO local_admin_reset (id, code_hash, expires_at) VALUES (1, $1, $2)
+             ON CONFLICT (id) DO UPDATE SET code_hash = EXCLUDED.code_hash,
+                expires_at = EXCLUDED.expires_at",
+        )
+        .bind(code_hash)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?;
+        tx.commit().await.map_err(e)?;
+        Ok(epoch)
+    }
+
+    async fn redeem_local_admin_reset(
+        &self,
+        code_hash: &str,
+        password_phc: &str,
+        secret_b32: &str,
+        pending_expires_at: i64,
+    ) -> Result<Option<i64>, String> {
+        if code_hash.is_empty() {
+            return Ok(None);
+        }
+        let now = Self::now_secs();
+        let e = |e: sqlx::Error| format!("redeem_local_admin_reset: {e}");
+        let mut tx = self.pool.begin().await.map_err(e)?;
+        // Same lock order as reset (local_admin, then the marker): no deadlock.
+        sqlx::query("SELECT 1 FROM local_admin WHERE id = 1 FOR UPDATE")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(e)?;
+        // Row lock: a concurrent redeem re-evaluates the WHERE and finds it blanked.
+        let used = sqlx::query(
+            "UPDATE local_admin_reset SET code_hash = ''
+             WHERE id = 1 AND code_hash = $1 AND expires_at > $2",
+        )
+        .bind(code_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?
+        .rows_affected();
+        if used == 0 {
+            return Ok(None);
+        }
+        let epoch: i64 = sqlx::query_scalar(
+            "UPDATE local_admin SET state = 'pending', password_phc = $1, secret_enc = $2,
+                last_used_step = 0, auth_epoch = auth_epoch + 1, expires_at = $3, updated_at = $4
+             WHERE id = 1 RETURNING auth_epoch",
+        )
+        .bind(password_phc)
+        .bind(self.encrypt(secret_b32))
+        .bind(pending_expires_at)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(e)?;
+        tx.commit().await.map_err(e)?;
+        Ok(Some(epoch))
+    }
+
     async fn reset_admin_totp(&self, hash_prefix: &str) -> Result<usize, String> {
         if hash_prefix.len() < 8 || !hash_prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("reset_admin_totp: prefix must be at least 8 hex characters".into());
@@ -731,6 +1035,55 @@ impl DbBackend for PostgresDb {
         Ok(())
     }
 
+    async fn save_admin_settings(
+        &self,
+        epoch: i64,
+        settings: &GlobalSettings,
+        embed_key: Option<Option<&str>>,
+        index_pair: Option<Option<(&str, &str)>>,
+        rerank: Option<&RerankConfig>,
+    ) -> Result<(), String> {
+        let scopes = serde_json::to_string(&settings.kb_scopes).map_err(|e| e.to_string())?;
+        let cascade =
+            serde_json::to_string(&settings.cascade_multipliers).map_err(|e| e.to_string())?;
+        let embed = serde_json::to_string(&settings.embed).map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT auth_epoch FROM local_admin WHERE id = 1 AND state = 'active' FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if found != Some(epoch) {
+            return Err("admin session revoked".into());
+        }
+        sqlx::query("UPDATE global_settings SET updated_at = $1, set_by_token_hash = $2, kb_scopes_json = $3, cascade_multipliers_json = $4, embed_settings_json = $5 WHERE id = 1")
+            .bind(Self::now_secs()).bind(bsmcp_common::settings::hash_token_id("local-admin"))
+            .bind(scopes).bind(cascade).bind(embed)
+            .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        if let Some(key) = embed_key {
+            sqlx::query("UPDATE global_settings SET embed_api_key_enc = $1 WHERE id = 1")
+                .bind(key.map(|k| self.encrypt(k)))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(pair) = index_pair {
+            let (id, secret) = pair.map_or((None, None), |(i, s)| {
+                (Some(self.encrypt(i)), Some(self.encrypt(s)))
+            });
+            sqlx::query("UPDATE global_settings SET index_token_id_enc = $1, index_token_secret_enc = $2 WHERE id = 1")
+                .bind(id).bind(secret).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        }
+        if let Some(cfg) = rerank {
+            sqlx::query("UPDATE global_settings SET rerank_config_json = $1, rerank_api_key_enc = $2 WHERE id = 1")
+                .bind(serde_json::to_string(cfg).map_err(|e| e.to_string())?)
+                .bind(cfg.api_key.as_deref().map(|k| self.encrypt(k)))
+                .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
     async fn get_embed_api_key(&self) -> Result<Option<String>, String> {
         let enc: Option<String> =
             sqlx::query_scalar("SELECT embed_api_key_enc FROM global_settings WHERE id = 1")
@@ -755,6 +1108,90 @@ impl DbBackend for PostgresDb {
             .await
             .map(|_| ())
             .map_err(|e| format!("set_embed_api_key: {e}"))
+    }
+
+    async fn get_rerank_config(&self) -> Result<Option<RerankConfig>, String> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT rerank_config_json, rerank_api_key_enc FROM global_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("get_rerank_config: {e}"))?;
+        let (json, enc) =
+            row.ok_or_else(|| "get_rerank_config: settings row unreadable or missing".to_string())?;
+        let Some(json) = json else { return Ok(None) };
+        let mut cfg: RerankConfig =
+            serde_json::from_str(&json).map_err(|_| "rerank config is unreadable".to_string())?;
+        if let Some(e) = enc {
+            cfg.api_key = Some(
+                self.decrypt(&e)
+                    .ok_or_else(|| "rerank API key cannot be decrypted".to_string())?,
+            );
+        }
+        Ok(Some(cfg))
+    }
+
+    async fn save_rerank_config(&self, config: &RerankConfig) -> Result<(), String> {
+        let json = serde_json::to_string(config).map_err(|e| format!("save_rerank_config: {e}"))?;
+        sqlx::query(
+            "UPDATE global_settings SET rerank_config_json = $1, rerank_api_key_enc = $2 WHERE id = 1",
+        )
+        .bind(json)
+        .bind(config.api_key.as_deref().map(|k| self.encrypt(k)))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("save_rerank_config: {e}"))
+        .and_then(|r| {
+            (r.rows_affected() == 1)
+                .then_some(())
+                .ok_or_else(|| "save_rerank_config: settings row missing".to_string())
+        })
+    }
+
+    async fn get_index_credentials(&self) -> Result<Option<(String, String)>, String> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT index_token_id_enc, index_token_secret_enc FROM global_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("get_index_credentials: {e}"))?;
+        match row {
+            // Missing singleton row is corruption: fail closed, no env fallback.
+            None => Err("get_index_credentials: settings row unreadable or missing".to_string()),
+            Some((None, None)) => Ok(None),
+            Some((Some(i), Some(s))) => match (self.decrypt(&i), self.decrypt(&s)) {
+                (Some(i), Some(s)) => Ok(Some((i, s))),
+                _ => Err("index credentials cannot be decrypted".to_string()),
+            },
+            // A half-written pair is corruption, not "absent".
+            Some(_) => Err("index credentials are incomplete".to_string()),
+        }
+    }
+
+    async fn set_index_credentials(&self, id: &str, secret: &str) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE global_settings SET index_token_id_enc = $1, index_token_secret_enc = $2 WHERE id = 1",
+        )
+        .bind(self.encrypt(id))
+        .bind(self.encrypt(secret))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("set_index_credentials: {e}"))
+        .and_then(|r| {
+            (r.rows_affected() == 1)
+                .then_some(())
+                .ok_or_else(|| "set_index_credentials: settings row missing".to_string())
+        })
+    }
+
+    async fn clear_index_credentials(&self) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE global_settings SET index_token_id_enc = NULL, index_token_secret_enc = NULL WHERE id = 1",
+        )
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("clear_index_credentials: {e}"))
     }
 }
 
@@ -3265,3 +3702,232 @@ fn embed_job_from_row(r: sqlx::postgres::PgRow) -> EmbedJob {
 const EMBED_JOB_COLS: &str =
     "id, scope, status, total_pages, done_pages, started_at, finished_at, error, worker_id, \
      resolved_status, prev_status, resolved_at, retry_of";
+
+#[cfg(test)]
+mod admin_setup_tests {
+    use super::*;
+    use std::sync::Arc;
+    static PG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL: set BSMCP_TEST_POSTGRES_URL"]
+    async fn stale_admin_settings_after_reset_requires_postgres() {
+        let _lock = PG_TEST_LOCK.lock().await;
+        let url =
+            std::env::var("BSMCP_TEST_POSTGRES_URL").expect("disposable PostgreSQL URL required");
+        let db = PostgresDb::new(&url, "test-encryption-key-thirty-two-chars-long")
+            .await
+            .unwrap();
+        sqlx::query("TRUNCATE local_admin, local_admin_reset, local_admin_recovery")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let expiry = PostgresDb::now_secs() + 600;
+        assert!(db
+            .begin_admin_setup("admin", "phc", "secret", expiry)
+            .await
+            .unwrap());
+        assert!(db.complete_admin_setup(1, 1, &[]).await.unwrap());
+        let gated_epoch = db.admin_auth_epoch().await.unwrap();
+        db.reset_local_admin_with_code("reset", expiry)
+            .await
+            .unwrap();
+        let mut settings = db.get_global_settings().await.unwrap();
+        settings.embed.batch_size = Some(42);
+        let rerank = RerankConfig {
+            provider: "local".into(),
+            ..Default::default()
+        };
+        assert!(db
+            .save_admin_settings(
+                gated_epoch,
+                &settings,
+                Some(Some("api-key")),
+                Some(Some(("id", "secret"))),
+                Some(&rerank)
+            )
+            .await
+            .is_err());
+        assert_ne!(
+            db.get_global_settings().await.unwrap().embed.batch_size,
+            Some(42)
+        );
+        assert!(db.get_embed_api_key().await.unwrap().is_none());
+        assert!(db.get_index_credentials().await.unwrap().is_none());
+        assert!(db.get_rerank_config().await.unwrap().is_none());
+        sqlx::query("TRUNCATE local_admin, local_admin_reset, local_admin_recovery")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    /// UNVERIFIED without Docker (same invocation as below).
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL: set BSMCP_TEST_POSTGRES_URL"]
+    async fn rerank_config_round_trip_requires_postgres() {
+        let _lock = PG_TEST_LOCK.lock().await;
+        let url = std::env::var("BSMCP_TEST_POSTGRES_URL")
+            .expect("BSMCP_TEST_POSTGRES_URL must point at a disposable database");
+        let db = PostgresDb::new(&url, "test-encryption-key-thirty-two-chars-long")
+            .await
+            .unwrap();
+        let cfg = RerankConfig {
+            provider: "voyage".into(),
+            model: Some("rerank-2".into()),
+            api_url: None,
+            api_key: Some("SENTINEL-key".into()),
+        };
+        db.save_rerank_config(&cfg).await.unwrap();
+        assert_eq!(db.get_rerank_config().await.unwrap(), Some(cfg));
+        let other = PostgresDb::new(&url, "another-encryption-key-thirty-two-chars!")
+            .await
+            .unwrap();
+        assert!(other.get_rerank_config().await.is_err());
+        sqlx::query("DELETE FROM global_settings")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.get_rerank_config().await.is_err());
+        sqlx::query("INSERT INTO global_settings (id, updated_at) VALUES (1, 0)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    /// UNVERIFIED without Docker (same invocation as below).
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL: set BSMCP_TEST_POSTGRES_URL"]
+    async fn index_credentials_round_trip_requires_postgres() {
+        let _lock = PG_TEST_LOCK.lock().await;
+        let url = std::env::var("BSMCP_TEST_POSTGRES_URL")
+            .expect("BSMCP_TEST_POSTGRES_URL must point at a disposable database");
+        let db = PostgresDb::new(&url, "test-encryption-key-thirty-two-chars-long")
+            .await
+            .unwrap();
+        db.clear_index_credentials().await.unwrap();
+        assert!(db.get_index_credentials().await.unwrap().is_none());
+        db.set_index_credentials("SENTINEL-id", "SENTINEL-secret")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_index_credentials().await.unwrap(),
+            Some(("SENTINEL-id".into(), "SENTINEL-secret".into()))
+        );
+        let other = PostgresDb::new(&url, "another-encryption-key-thirty-two-chars!")
+            .await
+            .unwrap();
+        assert!(other.get_index_credentials().await.is_err());
+        db.clear_index_credentials().await.unwrap();
+        assert!(db.get_index_credentials().await.unwrap().is_none());
+        // Missing singleton row: fail closed (restored afterwards).
+        sqlx::query("DELETE FROM global_settings")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.get_index_credentials().await.is_err());
+        assert!(db.set_index_credentials("a", "b").await.is_err());
+        sqlx::query("INSERT INTO global_settings (id, updated_at) VALUES (1, 0)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    /// UNVERIFIED in CI/dev without Docker. Run explicitly against a disposable
+    /// pgvector database:
+    /// `BSMCP_TEST_POSTGRES_URL=postgres://... cargo test -p bsmcp-db-postgres -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL: set BSMCP_TEST_POSTGRES_URL"]
+    async fn local_admin_lifecycle_requires_postgres() {
+        let _lock = PG_TEST_LOCK.lock().await;
+        let url = std::env::var("BSMCP_TEST_POSTGRES_URL")
+            .expect("BSMCP_TEST_POSTGRES_URL must point at a disposable database");
+        let db = Arc::new(
+            PostgresDb::new(&url, "test-encryption-key-thirty-two-chars-long")
+                .await
+                .unwrap(),
+        );
+        // TRUNCATE does not fire the row-level delete guard.
+        sqlx::query("TRUNCATE local_admin")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.admin_auth_epoch().await.unwrap(), 0);
+        let soon = PostgresDb::now_secs() + 600;
+        assert!(db
+            .begin_admin_setup("a", "phc", "SECRET", soon)
+            .await
+            .unwrap());
+        assert!(!db.begin_admin_setup("b", "phc", "S2", soon).await.unwrap());
+        let acc = db.admin_account().await.unwrap().unwrap();
+        assert!(!acc.active && acc.secret_b32 == "SECRET" && acc.auth_epoch == 1);
+        assert!(!db.complete_admin_setup(99, 5, &[]).await.unwrap());
+        assert!(db.complete_admin_setup(1, 5, &["h".into()]).await.unwrap());
+        assert!(!db.complete_admin_setup(2, 6, &[]).await.unwrap());
+        let acc = db.admin_account().await.unwrap().unwrap();
+        assert!(acc.active && acc.last_used_step == 5 && acc.auth_epoch == 2);
+        assert!(!db.begin_admin_setup("c", "phc", "S3", soon).await.unwrap());
+        // Row deletion (which would reset the epoch) is refused.
+        assert!(sqlx::query("DELETE FROM local_admin")
+            .execute(&db.pool)
+            .await
+            .is_err());
+        assert_eq!(db.admin_auth_epoch().await.unwrap(), 2);
+        // Concurrent first inserts: exactly one wins.
+        sqlx::query("TRUNCATE local_admin")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    db.begin_admin_setup(&format!("u{i}"), "p", "s", soon)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            wins += t.await.unwrap() as u32;
+        }
+        assert_eq!(wins, 1);
+        // Reset / redeem / recovery (UNVERIFIED without a live PostgreSQL).
+        sqlx::query("TRUNCATE local_admin, local_admin_reset, local_admin_recovery")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.reset_local_admin_with_code("r", soon).await.is_err());
+        assert!(db.begin_admin_setup("a", "phc", "S", soon).await.unwrap());
+        assert!(db.reset_local_admin_with_code("r", soon).await.is_err());
+        assert!(db
+            .complete_admin_setup(1, 5, &["rc1".into()])
+            .await
+            .unwrap());
+        assert!(db.consume_local_admin_recovery_code("rc1").await.unwrap());
+        assert!(!db.consume_local_admin_recovery_code("rc1").await.unwrap());
+        let other = PostgresDb::new(&url, "other-encryption-key-thirty-two-chars")
+            .await
+            .unwrap();
+        assert!(other.reset_local_admin_with_code("rh", soon).await.is_err());
+        assert_eq!(db.admin_auth_epoch().await.unwrap(), 2);
+        let epoch = db.reset_local_admin_with_code("rh", soon).await.unwrap();
+        assert_eq!(epoch, 3);
+        assert_eq!(db.admin_account().await.unwrap().unwrap().password_phc, "");
+        assert!(db
+            .redeem_local_admin_reset("bad", "p", "S2", soon)
+            .await
+            .unwrap()
+            .is_none());
+        let db2 = db.clone();
+        let (r1, r2) = tokio::join!(
+            db.redeem_local_admin_reset("rh", "p1", "S2", soon),
+            db2.redeem_local_admin_reset("rh", "p2", "S3", soon)
+        );
+        assert_eq!(r1.unwrap().is_some() as u8 + r2.unwrap().is_some() as u8, 1);
+        sqlx::query("TRUNCATE local_admin, local_admin_reset, local_admin_recovery")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+}

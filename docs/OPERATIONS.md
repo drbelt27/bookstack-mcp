@@ -89,6 +89,19 @@ Counts are per UTC day (7 days), kept as `webhook_accepted_day_<n>` keys. Reject
 - BookStack does not retry a failed webhook. An event lost while the MCP is down is lost; the periodic delta walk (`BSMCP_INDEX_DELTA_INTERVAL_SECONDS`) catches modified pages and, since the deletion sweep, deleted pages (hourly). Chapter/book/shelf deletions and permission changes still rely on webhooks or the next full walk.
 - Where you cannot put a proxy in front of the MCP, leave the webhook disabled and rely on the periodic walks. Do not send unauthenticated requests or put the secret in the query string (it is still accepted but deprecated, and it leaks into logs).
 
+## First admin setup and upgrade check
+
+Setup uses `BSMCP_ADMIN_SETUP_CODE` (64 lowercase hex, `openssl rand -hex 32`, forwarded to `bsmcp-server` only). Procedure, exposure window and proxy/allowlist rules: [CONFIGURATION.md](CONFIGURATION.md#admin-account-and-setup-code) and [MIGRATION.md](MIGRATION.md#from-v016x-to-the-local-admin-release). Quick checks after a deploy: `/health` answers; `docker compose logs bsmcp-server` shows `admin_setup_open` only while no admin exists and a code is set; `/settings` redirects to `/admin/login`; a Bearer token on `/status` is refused. Back up the database **and** keep `BSMCP_ENCRYPTION_KEY` before upgrading; rollback = restore both with the old image and compose files.
+
+## Lost admin password or authenticator
+
+Run on the server host (Docker: `docker exec -it <container> bsmcp-server admin reset`):
+
+1. `bsmcp-server admin reset`, type `RESET`. It signs the admin out everywhere at once (also while the server keeps running), removes password, authenticator and recovery codes, and prints a one-time reset code once. Only its hash is stored; it expires after 15 minutes. There is no `--force` and no HTTP route that creates a code.
+2. Open `/admin/recover`, enter the code, choose a new password, scan the new authenticator key and confirm. The account name is kept; new recovery codes are shown once.
+
+Needs the same `BSMCP_ENCRYPTION_KEY` as the database. It only works for an already activated admin (first setup uses `BSMCP_ADMIN_SETUP_CODE`, which never resets an existing admin). An unused recovery code replaces the authenticator code at sign-in; the password is still required. Run `admin reset` again if the code expired or the new enrolment was abandoned.
+
 ## Backup and restore
 
 SQLite deployments: the server writes a consistent snapshot every `BSMCP_BACKUP_INTERVAL` hours (set it; it is off by default) to `BSMCP_BACKUP_PATH` (`/data/backups`, inside the `bsmcp-data` volume) as `bookstack-mcp-backup-YYYYMMDDTHHMMSS.db`. `/status` shows the age of the newest one. `scripts/update.sh` also takes a backup before touching anything.

@@ -218,4 +218,4 @@ Not checkable from inside the container: iptables/nftables, host firewall, rever
 
 ### System card on /status
 
-When semantic search is enabled, `/status` shows an admin-only **System** card (sign in through `/settings` first; non-admins see the page as before): server and embedder versions, embedder load state and model, last full/delta walk and deletion sweep, **last webhook received and last rejected** (a rejection means the secret header is missing or wrong, the usual reverse-proxy mistake), backup age, and a **Run diagnostics** button that runs the same checks as the CLI.
+When semantic search is enabled, `/status` shows an admin-only **System** card (sign in at `/admin/login` first; without an admin session the card is hidden): server and embedder versions, embedder load state and model, last full/delta walk and deletion sweep, **last webhook received and last rejected** (a rejection means the secret header is missing or wrong, the usual reverse-proxy mistake), backup age, and a **Run diagnostics** button that runs the same checks as the CLI.

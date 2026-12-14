@@ -86,10 +86,8 @@ pub struct AppState {
     pub known_urls: Vec<String>,
     pub authorize_guard: Arc<crate::login_guard::LoginGuard>,
     pub register_guard: Arc<crate::login_guard::LoginGuard>,
-    /// Admin TOTP (issue #45): mode, per-admin attempt limiter, pending logins.
-    pub admin_2fa: crate::admin_2fa::Mode,
-    pub admin_otp_guard: Arc<crate::login_guard::LoginGuard>,
-    pub pending_2fa: crate::admin_2fa::PendingStore,
+    /// Local admin account state: sessions, setup code, limiters, pending steps.
+    pub local_admin: Arc<crate::local_admin::LocalAdminState>,
     /// Trusted proxies + /settings gating; `main` overrides the default.
     pub net: Arc<crate::login_guard::NetConfig>,
     streamable_rate_limits: Arc<RwLock<HashMap<String, Arc<Mutex<RateLimit>>>>>,
@@ -104,7 +102,6 @@ pub struct AppState {
     backup_path: PathBuf,
     pub semantic: Option<Arc<SemanticState>>,
     pub staging: crate::staging::StagingStore,
-    pub settings_sessions: crate::settings_ui::SettingsSessionStore,
     /// Index db is always present (sqlite has full impl, postgres returns
     /// stub errors per #36). Webhook handler enqueues page:{id} index jobs
     /// here when BookStack page events arrive.
@@ -185,9 +182,7 @@ impl AppState {
             known_urls,
             authorize_guard: Arc::new(crate::login_guard::LoginGuard::new(20)),
             register_guard: Arc::new(crate::login_guard::LoginGuard::new(10)),
-            admin_2fa: crate::admin_2fa::Mode::Off,
-            admin_otp_guard: Arc::new(crate::login_guard::LoginGuard::new(10)),
-            pending_2fa: crate::admin_2fa::PendingStore::default(),
+            local_admin: Arc::new(crate::local_admin::LocalAdminState::new(None)),
             net: Arc::new(crate::login_guard::NetConfig::default()),
             streamable_rate_limits: Arc::new(RwLock::new(HashMap::new())),
             streamable_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -197,7 +192,6 @@ impl AppState {
             backup_path,
             semantic,
             staging: crate::staging::new_staging_store(),
-            settings_sessions: crate::settings_ui::new_settings_store(),
             index_db,
             timezone,
         }
@@ -1065,20 +1059,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_or_restricted_settings_flow_is_refused() {
+    async fn return_to_settings_never_issues_an_admin_cookie() {
+        // A valid BookStack token with the legacy `return_to=/settings` gets the
+        // ordinary OAuth redirect: no admin cookie, with settings on, off or restricted.
         let (mut state, _) = counting_state().await;
-        state.net =
-            Arc::new(crate::login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap());
-        let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        state.net = Arc::new(
+        for net in [
+            crate::login_guard::NetConfig::default(),
+            crate::login_guard::NetConfig::from_vars(None, Some("false"), None).unwrap(),
             crate::login_guard::NetConfig::from_vars(None, None, Some("10.0.0.0/8")).unwrap(),
-        );
-        let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        // OAuth (non-settings) login is unaffected by the settings allowlist.
-        let r = login(&state, "203.0.113.1", ("tid", "good"), false).await;
-        assert_eq!(r.status(), StatusCode::FOUND);
+        ] {
+            state.net = Arc::new(net);
+            let r = login(&state, "203.0.113.1", ("tid", "good"), true).await;
+            assert_eq!(r.status(), StatusCode::FOUND);
+            assert!(!r.headers().contains_key("set-cookie"));
+            let to = r.headers()["location"].to_str().unwrap();
+            assert!(to.starts_with("http://x/cb?code="), "{to}");
+            let r = login(&state, "203.0.113.1", ("tid", "good"), false).await;
+            assert_eq!(r.status(), StatusCode::FOUND);
+        }
     }
 
     #[tokio::test]

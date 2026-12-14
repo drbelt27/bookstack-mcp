@@ -62,6 +62,10 @@ if [ "$(stat -c %a "$W/m" 2>/dev/null)" = 600 ]; then
   check "install: .env mode 600" test "$(stat -c %a "$D/.env")" = 600
 else echo "skip - .env mode 600 (chmod not effective on this filesystem)"; fi
 check "install: no secret value in stdout/stderr" bash -c "! cat '$W/out1' '$W/out2' | grep -qF -e '$S1' -e \"\$(sed -n 's/^BSMCP_ENCRYPTION_KEY=//p' '$D/.env')\" -e 'sp ace'"
+SC=$(val "$D" BSMCP_ADMIN_SETUP_CODE)
+check "install: admin setup code is 64 lowercase hex" bash -c "[[ '$SC' =~ ^[0-9a-f]{64}\$ ]]"
+check "install: admin setup code kept on re-run" test "$SC" = "$(val "$D" BSMCP_ADMIN_SETUP_CODE)"
+check "install: admin setup code not printed" bash -c "! cat '$W/out1' '$W/out2' | grep -qF '$SC'"
 check "install: prints Apache and Nginx snippets" bash -c "grep -q 'proxy_buffering off' '$W/out1' && grep -q 'ProxyPass' '$W/out1'"
 D2=$(newdir dry)
 bash "$ROOT/scripts/install.sh" --yes --dry-run --dir "$D2" --db sqlite --semantic off --public-domain h.example --bookstack-url https://b.example --skip-net-check >"$W/out3" 2>&1

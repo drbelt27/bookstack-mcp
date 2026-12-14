@@ -39,6 +39,7 @@ pgvector = { version = "0.4", features = ["sqlx"] }
 # release.yml's binary matrix builds bsmcp-server for all five targets, so this
 # crate is the right place for the dep.
 openssl = { version = "0.10", features = ["vendored"] }
+argon2 = "0.5"
 
 [dev-dependencies]
 # Used to exercise the SettingsForm parser directly in tests without booting

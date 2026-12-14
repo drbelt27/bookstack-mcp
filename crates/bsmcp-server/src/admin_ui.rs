@@ -130,7 +130,7 @@ pub fn respond(status: StatusCode, html: String) -> Response {
 }
 
 /// Like `respond`, but CSP also allows `img-src 'self'`. Only the 2FA
-/// enrolment page uses it (its QR is served from `/2fa/qr`); no `data:` images.
+/// enrolment page uses it (its QR is served from `/admin/setup/qr`); no `data:` images.
 pub fn respond_img(status: StatusCode, html: String) -> Response {
     let mut r = respond(status, html);
     r.headers_mut().insert(
@@ -157,10 +157,11 @@ pub fn notice(status: StatusCode, feat: Features, title: &str, msg: &str) -> Res
 }
 
 pub fn unauthorized(feat: Features) -> Response {
+    // Admin pages take the local admin cookie only; a Bearer token never counts.
     let signin = if feat.settings {
-        r#" Sign in via <a href="/settings">/settings</a> or send a Bearer token."#
+        r#" <a href="/admin/login">Sign in</a> as the admin."#
     } else {
-        " Send a Bearer token."
+        " Admin sign-in is disabled on this server."
     };
     notice(
         StatusCode::UNAUTHORIZED,
@@ -177,28 +178,6 @@ pub fn forbidden(feat: Features) -> Response {
         "Forbidden",
         "<p>This request was refused (cross-origin, or not an admin).</p>",
     )
-}
-
-/// Auth + CSRF gate for state-changing job actions. A Bearer caller is
-/// exempt from the Origin check (browsers never attach one cross-site); a
-/// cookie-only caller must pass the same Origin check as `POST /settings`.
-pub fn mutation_gate(
-    bearer_ok: bool,
-    cookie_ok: bool,
-    headers: &axum::http::HeaderMap,
-    known_urls: &[String],
-    feat: Features,
-) -> Option<Response> {
-    if bearer_ok {
-        return None;
-    }
-    if !cookie_ok {
-        return Some(unauthorized(feat));
-    }
-    if !crate::settings_ui::settings_post_origin_allowed(headers, known_urls) {
-        return Some(forbidden(feat));
-    }
-    None
 }
 
 /// `GET /assets/admin.css`. Public and versioned by `?v=`, so cache it.
@@ -295,7 +274,6 @@ pub(crate) mod test_util {
 mod tests {
     use super::test_util::assert_clean;
     use super::*;
-    use axum::http::HeaderMap;
 
     #[test]
     fn shell_is_clean_marks_current_and_hides_status_without_semantic() {
@@ -330,14 +308,17 @@ mod tests {
             &futures::executor::block_on(axum::body::to_bytes(r.into_body(), 1 << 20)).unwrap(),
         )
         .to_string();
-        assert!(!body.contains("/settings"), "{body}");
-        assert!(body.contains("Bearer"));
+        assert!(
+            !body.contains("/settings") && !body.contains("/admin/login"),
+            "{body}"
+        );
         let on = futures::executor::block_on(axum::body::to_bytes(
             unauthorized(Features::ALL).into_body(),
             1 << 20,
         ))
         .unwrap();
-        assert!(String::from_utf8_lossy(&on).contains(r#"href="/settings""#));
+        let on = String::from_utf8_lossy(&on);
+        assert!(on.contains(r#"href="/admin/login""#) && !on.contains("Bearer"));
     }
 
     #[test]
@@ -376,49 +357,6 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert_secure(&r);
         assert_secure(&notice(StatusCode::GONE, Features::ALL, "Gone", "<p>x</p>"));
-    }
-
-    fn headers(origin: Option<&str>) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "mcp.example.com".parse().unwrap());
-        if let Some(o) = origin {
-            h.insert(header::ORIGIN, o.parse().unwrap());
-        }
-        h
-    }
-
-    #[test]
-    fn mutation_gate_enforces_origin_for_cookie_callers_only() {
-        let urls = vec!["https://mcp.example.com".to_string()];
-        // Cookie caller: cross-origin and missing Origin are refused (403, secure headers).
-        for origin in [Some("https://evil.example.com"), None] {
-            let r = mutation_gate(false, true, &headers(origin), &urls, Features::ALL).unwrap();
-            assert_eq!(r.status(), StatusCode::FORBIDDEN);
-            assert_secure(&r);
-        }
-        // Cookie caller, same origin: allowed.
-        assert!(mutation_gate(
-            false,
-            true,
-            &headers(Some("https://mcp.example.com")),
-            &urls,
-            Features::ALL
-        )
-        .is_none());
-        // Bearer caller: allowed with or without an Origin, even a foreign one.
-        assert!(mutation_gate(true, false, &headers(None), &urls, Features::ALL).is_none());
-        assert!(mutation_gate(
-            true,
-            true,
-            &headers(Some("https://evil.example.com")),
-            &urls,
-            Features::ALL
-        )
-        .is_none());
-        // No credentials at all: 401 with secure headers.
-        let r = mutation_gate(false, false, &headers(None), &urls, Features::ALL).unwrap();
-        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-        assert_secure(&r);
     }
 
     #[tokio::test]

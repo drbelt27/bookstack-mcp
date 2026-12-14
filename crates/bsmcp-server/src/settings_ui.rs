@@ -3,177 +3,49 @@
 //! v0.10.0: collapsed to admin-only global server config. Per-user
 //! settings + briefing-only fields were stripped in #78.
 //!
-//! Auth flow:
-//! 1. User visits GET /settings → no cookie → redirect to /authorize?return_to=/settings
-//! 2. /authorize validates the BookStack token and (if return_to is /settings)
-//!    creates a settings session, sets a cookie, redirects to /settings.
-//! 3. /settings reads the cookie, looks up credentials, renders the form.
-//! 4. POST /settings parses the form, persists, redirects.
-
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+//! Auth flow: local admin account only (`local_admin.rs`). GET /settings without
+//! a valid admin cookie redirects to `/admin/login`; POST /settings needs the
+//! cookie, a same-origin request and a recent OTP. BookStack tokens play no part.
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Form;
 use serde::Deserialize;
-use tokio::sync::RwLock;
-use zeroize::Zeroize;
 
 use bsmcp_common::settings::{
-    hash_token_id, validate_embed_api_key, CascadeMultipliers, EmbedSettings, GlobalSettings,
+    validate_embed_api_key, CascadeMultipliers, EmbedSettings, GlobalSettings, RerankConfig,
     ScopeDef,
 };
 
-use crate::admin_ui::{esc, forbidden, notice, page, redirect, respond, Features};
+use crate::admin_ui::{esc, notice, page, redirect, respond, Features};
+use crate::local_admin::{
+    admin_gate, admin_mutation_gate, reauth_form_extra, require_recent_factor,
+};
 use crate::sse::AppState;
-
-pub const SETTINGS_COOKIE_NAME: &str = "bsmcp_settings_session";
-pub const SETTINGS_SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
-
-pub struct SettingsSession {
-    pub token_id: String,
-    pub token_secret: String,
-    pub created_at: Instant,
-    /// When this session last passed a second factor (issue #45).
-    pub otp_at: Option<Instant>,
-}
-
-impl Drop for SettingsSession {
-    fn drop(&mut self) {
-        self.token_id.zeroize();
-        self.token_secret.zeroize();
-    }
-}
-
-pub type SettingsSessionStore = Arc<RwLock<HashMap<String, SettingsSession>>>;
-
-pub fn new_settings_store() -> SettingsSessionStore {
-    Arc::new(RwLock::new(HashMap::new()))
-}
-
-pub fn spawn_settings_cleanup(store: SettingsSessionStore) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut sessions = store.write().await;
-            sessions.retain(|_, s| s.created_at.elapsed() < SETTINGS_SESSION_TTL);
-        }
-    });
-}
-
-pub async fn issue_settings_session(
-    store: &SettingsSessionStore,
-    token_id: &str,
-    token_secret: &str,
-    otp_verified: bool,
-) -> String {
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let mut sessions = store.write().await;
-    if sessions.len() >= 1000 {
-        sessions.retain(|_, s| s.created_at.elapsed() < SETTINGS_SESSION_TTL);
-    }
-    sessions.insert(
-        session_id.clone(),
-        SettingsSession {
-            token_id: token_id.to_string(),
-            token_secret: token_secret.to_string(),
-            created_at: Instant::now(),
-            otp_at: otp_verified.then(Instant::now),
-        },
-    );
-    session_id
-}
-
-pub fn build_session_cookie(session_id: &str) -> String {
-    // Path=/ so the cookie is sent on every endpoint that admits a
-    // settings-session cookie auth path. Originally scoped to `/settings`
-    // which silently broke browser-session auth on `/status` (page never
-    // renders) and `/cancel/...` redirects. The session id is opaque,
-    // HttpOnly, and cap'd at SETTINGS_SESSION_TTL so the widened scope
-    // doesn't change the threat model — same secret, more routes.
-    format!(
-        "{name}={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}; Secure",
-        name = SETTINGS_COOKIE_NAME,
-        id = session_id,
-        ttl = SETTINGS_SESSION_TTL.as_secs(),
-    )
-}
-
-fn cookie_session_id(headers: &HeaderMap) -> Option<&str> {
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
-    cookie_header
-        .split(';')
-        .map(str::trim)
-        .find_map(|kv| kv.strip_prefix(&format!("{}=", SETTINGS_COOKIE_NAME)))
-}
-
-/// True when the session passed a second factor within `REAUTH_WINDOW`.
-pub(crate) async fn otp_is_fresh(headers: &HeaderMap, store: &SettingsSessionStore) -> bool {
-    let Some(id) = cookie_session_id(headers) else {
-        return false;
-    };
-    let sessions = store.read().await;
-    sessions
-        .get(id)
-        .and_then(|s| s.otp_at)
-        .is_some_and(|t| t.elapsed() < crate::admin_2fa::REAUTH_WINDOW)
-}
-
-pub(crate) async fn mark_otp(headers: &HeaderMap, store: &SettingsSessionStore) {
-    if let Some(id) = cookie_session_id(headers) {
-        if let Some(s) = store.write().await.get_mut(id) {
-            s.otp_at = Some(Instant::now());
-        }
-    }
-}
-
-pub(crate) async fn resolve_session(
-    headers: &HeaderMap,
-    store: &SettingsSessionStore,
-) -> Option<(String, String)> {
-    let session_id = cookie_session_id(headers)?;
-
-    let sessions = store.read().await;
-    let session = sessions.get(session_id)?;
-    if session.created_at.elapsed() >= SETTINGS_SESSION_TTL {
-        return None;
-    }
-    Some((session.token_id.clone(), session.token_secret.clone()))
-}
-
-pub async fn has_valid_session(headers: &HeaderMap, store: &SettingsSessionStore) -> bool {
-    resolve_session(headers, store).await.is_some()
-}
 
 // --- Handlers ---
 
-pub(crate) const AUTHORIZE_REDIRECT: &str = "/authorize?response_type=code&client_id=settings-ui&redirect_uri=/settings&code_challenge=&code_challenge_method=&return_to=/settings";
+pub(crate) const LOGIN_PATH: &str = "/admin/login";
 
 pub async fn handle_settings_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if resolve_session(&headers, &state.settings_sessions)
-        .await
-        .is_none()
-    {
-        return redirect(AUTHORIZE_REDIRECT);
-    }
+    let session = match admin_gate(&state, &headers).await {
+        Ok(s) => s,
+        Err(r) if r.status() == StatusCode::UNAUTHORIZED => return redirect(LOGIN_PATH),
+        Err(r) => return r,
+    };
     let globals = state.db.get_global_settings().await.unwrap_or_default();
-    let mut extra = String::new();
-    // The embedder section is admin-only: shown only when BookStack says so.
-    if let Some((id, secret)) = resolve_session(&headers, &state.settings_sessions).await {
-        if state
-            .backend_client(&id, &secret)
-            .is_admin()
-            .await
-            .unwrap_or(false)
-        {
-            let key_set = state.db.get_embed_api_key().await.map(|k| k.is_some()).ok();
-            extra.push_str(&render_embed_section(&globals.embed, key_set));
-        }
-    }
-    extra.push_str(&crate::admin_2fa::settings_form_extra(&state, &headers).await);
+    let key_set = state.db.get_embed_api_key().await.map(|k| k.is_some()).ok();
+    let index_set = state
+        .db
+        .get_index_credentials()
+        .await
+        .map(|c| c.is_some())
+        .ok();
+    let mut extra = render_embed_section(&globals.embed, key_set);
+    extra.push_str(&render_index_token_section(index_set));
+    extra.push_str(&render_rerank_section(&state.db.get_rerank_config().await));
+    extra.push_str(&reauth_form_extra(&session));
     respond(
         StatusCode::OK,
         render_settings_page(&globals, Features::of(&state), &extra),
@@ -211,6 +83,24 @@ pub struct SettingsForm {
     pub embed_api_key: Option<String>,
     #[serde(default)]
     pub embed_api_key_clear: Option<String>,
+    /// Write-only BookStack indexing token pair (embedder + worker). Both or neither.
+    #[serde(default)]
+    pub index_token_id: Option<String>,
+    #[serde(default)]
+    pub index_token_secret: Option<String>,
+    #[serde(default)]
+    pub index_token_clear: Option<String>,
+    /// Reranker provider config. Blank/absent provider = no change. Key is write-only.
+    #[serde(default)]
+    pub rerank_provider: Option<String>,
+    #[serde(default)]
+    pub rerank_model: Option<String>,
+    #[serde(default)]
+    pub rerank_api_url: Option<String>,
+    #[serde(default)]
+    pub rerank_api_key: Option<String>,
+    #[serde(default)]
+    pub rerank_api_key_clear: Option<String>,
     /// Authenticator/recovery code, required to save when 2FA is on (issue #45).
     #[serde(default)]
     pub otp: Option<String>,
@@ -234,129 +124,121 @@ pub async fn handle_settings_post(
     headers: HeaderMap,
     Form(form): Form<SettingsForm>,
 ) -> Response {
-    if !settings_post_origin_allowed(&headers, &state.known_urls) {
-        return forbidden(Features::of(&state));
-    }
-    let (token_id, token_secret) = match resolve_session(&headers, &state.settings_sessions).await {
-        Some(creds) => creds,
-        None => return redirect(AUTHORIZE_REDIRECT),
+    let session = match admin_mutation_gate(&state, &headers).await {
+        Ok(s) => s,
+        Err(r) if r.status() == StatusCode::UNAUTHORIZED => return redirect(LOGIN_PATH),
+        Err(r) => return r,
     };
-
     let ip = state.net.client_ip(peer.ip(), &headers);
-    if let Some(r) =
-        crate::admin_2fa::reauth_gate(&state, &headers, ip, &token_id, form.otp.as_deref()).await
-    {
+    if let Some(r) = require_recent_factor(&state, &session, ip, form.otp.as_deref()).await {
         return r;
     }
 
-    let token_id_hash = hash_token_id(&token_id);
+    let mut globals = state.db.get_global_settings().await.unwrap_or_default();
 
-    // Globals: only persist when the calling token is admin.
-    let bs_client = state.backend_client(&token_id, &token_secret);
-    let is_admin = bs_client.is_admin().await.unwrap_or(false);
-    if !is_admin {
-        crate::login_guard::audit("settings-save", "denied", "not_admin", ip, Some(&token_id));
+    // Issue #48 — validate before anything is persisted so a bad value
+    // rejects the whole save.
+    let (new_embed, key_change) = match apply_embed_form(&globals.embed, &form) {
+        Ok(v) => v,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, e, Features::of(&state)),
+    };
+    let index_change = match index_change(&form) {
+        Ok(c) => c,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, e, Features::of(&state)),
+    };
+    // Unreadable stored config counts as "none stored": the admin re-enters the key.
+    let cur_rerank = state.db.get_rerank_config().await.ok().flatten();
+    let new_rerank = match rerank_change(cur_rerank.as_ref(), &form) {
+        Ok(v) => v,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, e, Features::of(&state)),
+    };
+    let mut changed: Vec<&str> = Vec::new();
+    if new_embed.batch_size != globals.embed.batch_size {
+        changed.push("embed_batch_size");
     }
-    if is_admin {
-        let mut globals = state.db.get_global_settings().await.unwrap_or_default();
+    if new_embed.delay_ms != globals.embed.delay_ms {
+        changed.push("embed_delay_ms");
+    }
+    if new_embed.api_url != globals.embed.api_url {
+        changed.push("embed_api_url");
+    }
+    globals.embed = new_embed;
 
-        // Issue #48 — validate before anything is persisted so a bad value
-        // rejects the whole save.
-        let (new_embed, key_change) = match apply_embed_form(&globals.embed, &form) {
-            Ok(v) => v,
-            Err(e) => return error_with(StatusCode::BAD_REQUEST, e, Features::of(&state)),
-        };
-        let mut changed: Vec<&str> = Vec::new();
-        if new_embed.batch_size != globals.embed.batch_size {
-            changed.push("embed_batch_size");
-        }
-        if new_embed.delay_ms != globals.embed.delay_ms {
-            changed.push("embed_delay_ms");
-        }
-        if new_embed.api_url != globals.embed.api_url {
-            changed.push("embed_api_url");
-        }
-        globals.embed = new_embed;
+    // Issue #80 — cascade multipliers. An empty input keeps the existing
+    // value (so partial form posts don't accidentally reset the cascade
+    // to defaults). Validation happens at the lib level via
+    // `CascadeMultipliers::validated`.
+    let mut new_cascade = globals.cascade_multipliers;
+    if let Some(v) = parse_optional_u32(&form.cascade_stage1) {
+        new_cascade.stage1 = v;
+    }
+    if let Some(v) = parse_optional_u32(&form.cascade_stage2) {
+        new_cascade.stage2 = v;
+    }
+    if let Some(v) = parse_optional_u32(&form.cascade_stage3) {
+        new_cascade.stage3 = v;
+    }
+    if let Some(v) = parse_optional_u32(&form.cascade_stage4) {
+        new_cascade.stage4 = v;
+    }
+    globals.cascade_multipliers = new_cascade.validated();
 
-        // Issue #80 — cascade multipliers. An empty input keeps the existing
-        // value (so partial form posts don't accidentally reset the cascade
-        // to defaults). Validation happens at the lib level via
-        // `CascadeMultipliers::validated`.
-        let mut new_cascade = globals.cascade_multipliers;
-        if let Some(v) = parse_optional_u32(&form.cascade_stage1) {
-            new_cascade.stage1 = v;
-        }
-        if let Some(v) = parse_optional_u32(&form.cascade_stage2) {
-            new_cascade.stage2 = v;
-        }
-        if let Some(v) = parse_optional_u32(&form.cascade_stage3) {
-            new_cascade.stage3 = v;
-        }
-        if let Some(v) = parse_optional_u32(&form.cascade_stage4) {
-            new_cascade.stage4 = v;
-        }
-        globals.cascade_multipliers = new_cascade.validated();
-
-        // Named scopes. Empty textarea = clear the map; otherwise the
-        // textarea must parse as `HashMap<String, ScopeDef>` JSON. Reject
-        // malformed input so a save can't silently drop the saved scopes.
-        if let Some(raw) = form.kb_scopes_json.as_deref().map(str::trim) {
-            if raw.is_empty() {
-                globals.kb_scopes = std::collections::HashMap::new();
-            } else {
-                match serde_json::from_str::<std::collections::HashMap<String, ScopeDef>>(raw) {
-                    Ok(map) => globals.kb_scopes = map,
-                    Err(e) => {
-                        return error_response(
-                            format!("Failed to parse kb_scopes JSON: {e}"),
-                            Features::of(&state),
-                        );
-                    }
+    // Named scopes. Empty textarea = clear the map; otherwise the
+    // textarea must parse as `HashMap<String, ScopeDef>` JSON. Reject
+    // malformed input so a save can't silently drop the saved scopes.
+    if let Some(raw) = form.kb_scopes_json.as_deref().map(str::trim) {
+        if raw.is_empty() {
+            globals.kb_scopes = std::collections::HashMap::new();
+        } else {
+            match serde_json::from_str::<std::collections::HashMap<String, ScopeDef>>(raw) {
+                Ok(map) => globals.kb_scopes = map,
+                Err(e) => {
+                    return error_response(
+                        format!("Failed to parse kb_scopes JSON: {e}"),
+                        Features::of(&state),
+                    );
                 }
             }
         }
+    }
 
-        if let Err(e) = state
-            .db
-            .save_global_settings(&globals, &token_id_hash)
-            .await
-        {
-            return error_response(
-                format!("Failed to save global settings: {e}"),
-                Features::of(&state),
-            );
-        }
-        let key_value = match &key_change {
-            KeyChange::Keep => None,
-            KeyChange::Set(k) => Some(Some(k.as_str())),
-            KeyChange::Clear => Some(None),
-        };
-        if let Some(v) = key_value {
-            if let Err(e) = state.db.set_embed_api_key(v).await {
-                // No shared transaction across the two writes: say so plainly.
-                crate::login_guard::audit(
-                    "settings-save",
-                    "partial",
-                    &format!("{},embed_api_key_not_saved", changed.join(",")),
-                    ip,
-                    Some(&token_id),
-                );
-                return error_response(
-                    format!("Settings saved; the API key was NOT saved ({e}). Enter it again."),
-                    Features::of(&state),
-                );
-            }
-            changed.push("embed_api_key");
-        }
-        // Names only, never values (secrets included).
-        crate::login_guard::audit(
-            "settings-save",
-            "success",
-            &changed.join(","),
-            ip,
-            Some(&token_id),
+    let key_value = match &key_change {
+        KeyChange::Keep => None,
+        KeyChange::Set(k) => Some(Some(k.as_str())),
+        KeyChange::Clear => Some(None),
+    };
+    let pair = match &index_change {
+        IndexChange::Keep => None,
+        IndexChange::Set(i, sec) => Some(Some((i.as_str(), sec.as_str()))),
+        IndexChange::Clear => Some(None),
+    };
+    if let Err(e) = state
+        .db
+        .save_admin_settings(
+            session.epoch,
+            &globals,
+            key_value,
+            pair,
+            new_rerank.as_ref(),
+        )
+        .await
+    {
+        return error_response(
+            format!("Settings were not saved: {e}"),
+            Features::of(&state),
         );
     }
+    if key_value.is_some() {
+        changed.push("embed_api_key");
+    }
+    if pair.is_some() {
+        changed.push("index_token");
+    }
+    if new_rerank.is_some() {
+        changed.push("rerank");
+    }
+    // Names only, never values (secrets included).
+    crate::login_guard::audit("settings-save", "success", &changed.join(","), ip, None);
 
     redirect("/settings")
 }
@@ -453,6 +335,75 @@ fn apply_embed_form(
     Ok((e, key))
 }
 
+enum IndexChange {
+    Keep,
+    Set(String, String),
+    Clear,
+}
+
+/// Token ID and secret are replaced together or not at all. Messages never
+/// contain the submitted values.
+fn index_change(form: &SettingsForm) -> Result<IndexChange, String> {
+    if form.index_token_clear.is_some() {
+        return Ok(IndexChange::Clear);
+    }
+    let get = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or("").to_string();
+    let (id, secret) = (get(&form.index_token_id), get(&form.index_token_secret));
+    match (id.is_empty(), secret.is_empty()) {
+        (true, true) => Ok(IndexChange::Keep),
+        (false, false) => {
+            for v in [&id, &secret] {
+                validate_embed_api_key(v).map_err(|_| {
+                    "BookStack token ID and secret must be 1-1024 characters with no whitespace."
+                        .to_string()
+                })?;
+            }
+            Ok(IndexChange::Set(id, secret))
+        }
+        _ => Err("Enter both the BookStack token ID and the secret, or neither.".to_string()),
+    }
+}
+
+/// New reranker config, or None when the form leaves it alone. The stored key
+/// is kept only for the same provider and API origin; otherwise it is dropped
+/// unless a new one is supplied. Messages never contain the submitted key.
+fn rerank_change(
+    cur: Option<&RerankConfig>,
+    form: &SettingsForm,
+) -> Result<Option<RerankConfig>, String> {
+    let trim = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let Some(provider) = trim(&form.rerank_provider) else {
+        return Ok(None);
+    };
+    let provider = provider.to_lowercase();
+    let local = matches!(provider.as_str(), "none" | "local");
+    let mut c = RerankConfig {
+        model: trim(&form.rerank_model),
+        api_url: if local {
+            None
+        } else {
+            trim(&form.rerank_api_url)
+        },
+        provider,
+        api_key: None,
+    };
+    if !local && form.rerank_api_key_clear.is_none() {
+        c.api_key = match trim(&form.rerank_api_key) {
+            Some(k) => Some(k),
+            None => cur
+                .filter(|o| o.provider == c.provider && o.api_origin() == c.api_origin())
+                .and_then(|o| o.api_key.clone()),
+        };
+    }
+    c.validate()?;
+    Ok(Some(c))
+}
+
 fn error_response(msg: String, feat: Features) -> Response {
     error_with(StatusCode::INTERNAL_SERVER_ERROR, msg, feat)
 }
@@ -491,6 +442,67 @@ fn render_embed_section(e: &EmbedSettings, key_set: Option<bool>) -> String {
         d = num(e.delay_ms),
         u = esc(e.api_url.as_deref().unwrap_or("")),
         ks = key_state,
+    )
+}
+
+/// Admin-only BookStack indexing token. `set` None = stored pair unreadable.
+fn render_index_token_section(set: Option<bool>) -> String {
+    let st = match set {
+        Some(true) => "set (dashboard)",
+        Some(false) => "not set (environment value, if any, applies)",
+        None => "unreadable: indexing is paused, enter it again",
+    };
+    format!(
+        r#"<h2>BookStack indexing token</h2>
+<p class="help">API token used by the embedder and the index worker. Write-only: a stored value is never shown. The dashboard value wins over the environment; without either, indexing waits (the server stays up). A change applies from the next job; a running job keeps its old token. Set both fields or neither.</p>
+<p><label for="index_token_id">Token ID (currently {st})</label></p>
+<p><input type="password" id="index_token_id" name="index_token_id" autocomplete="off" spellcheck="false" placeholder="leave blank to keep"></p>
+<p><label for="index_token_secret">Token secret</label></p>
+<p><input type="password" id="index_token_secret" name="index_token_secret" autocomplete="new-password" spellcheck="false" placeholder="leave blank to keep"></p>
+<p><label><input type="checkbox" name="index_token_clear" value="1"> Remove the stored token</label></p>"#
+    )
+}
+
+/// Admin-only reranker section. `Err` = stored config unreadable.
+fn render_rerank_section(cur: &Result<Option<RerankConfig>, String>) -> String {
+    let (c, state) = match cur {
+        Ok(Some(c)) => (
+            c.clone(),
+            if c.api_key.is_some() {
+                "key set"
+            } else {
+                "no key"
+            },
+        ),
+        Ok(None) => (
+            RerankConfig::default(),
+            "not configured (environment value, if any, applies)",
+        ),
+        Err(_) => (
+            RerankConfig::default(),
+            "unreadable: reranking is OFF until you save it again",
+        ),
+    };
+    let opt = |v: &str| {
+        let sel = if c.provider == v { " selected" } else { "" };
+        format!(r#"<option value="{v}"{sel}>{v}</option>"#)
+    };
+    format!(
+        r#"<h2>Reranker</h2>
+<p class="help">Provider objects are built when the embedder starts: a saved change applies only after an embedder restart (no hot swap) and may differ from the provider currently running until then. The dashboard value wins over <code>BSMCP_RERANK_*</code>. Local needs no key. Changing the provider or the API host removes the stored key unless you enter a new one in the same save. Status: {st}.</p>
+<p><label for="rerank_provider">Provider</label></p>
+<p><select id="rerank_provider" name="rerank_provider"><option value="">(no change)</option>{o}</select></p>
+<p><label for="rerank_model">Model</label></p>
+<p><input type="text" id="rerank_model" name="rerank_model" spellcheck="false" value="{m}"></p>
+<p><label for="rerank_api_url">API URL (http or https)</label></p>
+<p><input type="text" id="rerank_api_url" name="rerank_api_url" spellcheck="false" value="{u}"></p>
+<p><label for="rerank_api_key">API key (write-only)</label></p>
+<p><input type="password" id="rerank_api_key" name="rerank_api_key" autocomplete="new-password" spellcheck="false" placeholder="leave blank to keep"></p>
+<p><label><input type="checkbox" name="rerank_api_key_clear" value="1"> Remove the stored key</label></p>"#,
+        st = state,
+        o = ["none", "local", "voyage", "openai"].map(opt).concat(),
+        m = esc(c.model.as_deref().unwrap_or("")),
+        u = esc(c.api_url.as_deref().unwrap_or("")),
     )
 }
 
@@ -636,19 +648,19 @@ mod tests {
 
     // --- Issue #48: embedder settings, end to end through the handler ---
 
-    use crate::admin_2fa::tests::{body, code_now, enrol, new_state, peer, post_headers, Buf};
-    use crate::admin_2fa::Mode;
-
+    use crate::local_admin::testkit::{
+        body, code, login, make_stale, peer, post_headers, state_with, Buf,
+    };
     const KEY: &str = "sk-SENTINEL-provider-key-123";
 
-    async fn session(s: &AppState, id: &str, otp: bool) -> HeaderMap {
-        let sid = issue_settings_session(&s.settings_sessions, id, "sec", otp).await;
-        let mut h = post_headers();
-        h.insert(
-            header::COOKIE,
-            format!("{SETTINGS_COOKIE_NAME}={sid}").parse().unwrap(),
-        );
-        h
+    fn new_state() -> AppState {
+        state_with(vec!["https://mcp.example.com".into()], false).0
+    }
+
+    /// Same-origin headers carrying a fresh local-admin session.
+    async fn session(s: &AppState) -> HeaderMap {
+        let (cookie, _) = login(s).await;
+        post_headers(Some(&cookie))
     }
 
     async fn save(s: &AppState, h: HeaderMap, form: &str) -> Response {
@@ -660,8 +672,8 @@ mod tests {
 
     #[tokio::test]
     async fn admin_save_persists_and_applies_without_restart() {
-        let s = new_state(Mode::Off);
-        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+        let s = new_state();
+        let r = save(&s, session(&s).await, GOOD).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let g = s.db.get_global_settings().await.unwrap();
         assert_eq!((g.embed.batch_size, g.embed.delay_ms), (Some(8), Some(5)));
@@ -671,7 +683,7 @@ mod tests {
             Some(KEY)
         );
         // A second save without the key field keeps the key; a blank batch reverts to env.
-        let r = save(&s, session(&s, "admin", false).await, "embed_batch_size=").await;
+        let r = save(&s, session(&s).await, "embed_batch_size=").await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let g = s.db.get_global_settings().await.unwrap();
         assert_eq!((g.embed.batch_size, g.embed.delay_ms), (None, Some(5)));
@@ -680,18 +692,13 @@ mod tests {
             Some(KEY)
         );
         // Explicit removal.
-        save(
-            &s,
-            session(&s, "admin", false).await,
-            "embed_api_key_clear=1",
-        )
-        .await;
+        save(&s, session(&s).await, "embed_api_key_clear=1").await;
         assert!(s.db.get_embed_api_key().await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn invalid_values_are_rejected_clearly_and_nothing_is_saved() {
-        let s = new_state(Mode::Off);
+        let s = new_state();
         for (bad, msg) in [
             ("embed_batch_size=0", "Batch size"),
             ("embed_batch_size=abc", "whole number"),
@@ -702,7 +709,7 @@ mod tests {
             // One bad field voids the whole save, including the good ones.
             ("embed_batch_size=3&embed_delay_ms=999999", "Delay"),
         ] {
-            let r = save(&s, session(&s, "admin", false).await, bad).await;
+            let r = save(&s, session(&s).await, bad).await;
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
             let b = body(r).await;
             assert!(b.contains(msg), "{bad}: {b}");
@@ -714,45 +721,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_admin_and_cross_origin_cannot_change_embed_settings() {
-        let s = new_state(Mode::Off);
-        let r = save(&s, session(&s, "user-1", false).await, GOOD).await;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER); // silently dropped, like every field
-        assert_eq!(
-            s.db.get_global_settings().await.unwrap().embed,
-            EmbedSettings::default()
-        );
-        assert!(s.db.get_embed_api_key().await.unwrap().is_none());
-        // Wrong Origin: refused before the session is even consulted.
-        let mut h = session(&s, "admin", false).await;
+    async fn only_a_local_admin_cookie_and_same_origin_can_change_settings() {
+        let s = new_state();
+        login(&s).await; // the account exists; the callers below are not it
+        let unchanged = |s: AppState| async move {
+            assert_eq!(
+                s.db.get_global_settings().await.unwrap().embed,
+                EmbedSettings::default()
+            );
+            assert!(s.db.get_embed_api_key().await.unwrap().is_none());
+        };
+        // BookStack Bearer, legacy cookie, no credentials: bounced to the admin login.
+        let mut bearer = post_headers(None);
+        bearer.insert(header::AUTHORIZATION, "Bearer id:secret".parse().unwrap());
+        let legacy = post_headers(Some("bsmcp_settings_session=abc"));
+        for h in [bearer, legacy, post_headers(None)] {
+            let r = save(&s, h, GOOD).await;
+            assert_eq!(r.headers()[header::LOCATION], LOGIN_PATH);
+        }
+        unchanged(s.clone()).await;
+        // Wrong Origin with a valid session: refused.
+        let mut h = session(&s).await;
         h.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
         assert_eq!(save(&s, h, GOOD).await.status(), StatusCode::FORBIDDEN);
-        // No session: bounced to login.
-        let r = save(&s, post_headers(), GOOD).await;
-        assert_eq!(r.headers()[header::LOCATION], AUTHORIZE_REDIRECT);
-        assert_eq!(
-            s.db.get_global_settings().await.unwrap().embed,
-            EmbedSettings::default()
-        );
+        unchanged(s.clone()).await;
     }
 
     #[tokio::test]
-    async fn embed_save_requires_fresh_otp_when_2fa_enrolled() {
-        let s = new_state(Mode::Required);
-        let (secret, _) = enrol(&s, "admin").await;
-        // Session without a recent second factor: refused, nothing stored.
-        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+    async fn embed_save_requires_a_recent_otp() {
+        let s = new_state();
+        let (cookie, secret) = login(&s).await;
+        make_stale(&s, &cookie).await;
+        let h = || post_headers(Some(&cookie));
+        // Stale session without a code: refused, nothing stored.
+        let r = save(&s, h(), GOOD).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            s.db.get_global_settings().await.unwrap().embed,
-            EmbedSettings::default()
-        );
         assert!(s.db.get_embed_api_key().await.unwrap().is_none());
-        // A valid code in the form is accepted once...
-        let with_otp = format!("{GOOD}&otp={}", code_now(&secret, 1));
-        let r = save(&s, session(&s, "admin", false).await, &with_otp).await;
+        // A wrong code: refused.
+        let r = save(&s, h(), &format!("{GOOD}&otp=000000")).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // A valid code in the form is accepted once and refreshes the session.
+        let with_otp = format!("{GOOD}&otp={}", code(&secret, 1));
+        let r = save(&s, h(), &with_otp).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(s.db.get_embed_api_key().await.unwrap().is_some());
+        let r = save(&s, h(), "embed_batch_size=2").await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        // The same code cannot be replayed after the session goes stale again.
+        make_stale(&s, &cookie).await;
+        let r = save(&s, h(), &with_otp).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -770,16 +788,11 @@ mod tests {
                 .finish(),
         );
         tracing::callsite::rebuild_interest_cache();
-        let s = new_state(Mode::Off);
-        let r = save(&s, session(&s, "admin-SENTINEL", false).await, GOOD).await;
+        let s = new_state();
+        let r = save(&s, session(&s).await, GOOD).await;
         assert!(!body(r).await.contains(KEY));
         // Rejected save echoing a bad key must not reflect it either.
-        let r = save(
-            &s,
-            session(&s, "admin-SENTINEL", false).await,
-            "embed_api_key=bad%20KEY-SENTINEL",
-        )
-        .await;
+        let r = save(&s, session(&s).await, "embed_api_key=bad%20KEY-SENTINEL").await;
         assert!(!body(r).await.contains("KEY-SENTINEL"));
         // The page shows set/unset only.
         let g = s.db.get_global_settings().await.unwrap();
@@ -792,27 +805,16 @@ mod tests {
             out.contains("settings-save") && out.contains("embed_api_key"),
             "{out}"
         );
-        for needle in [KEY, "KEY-SENTINEL", "admin-SENTINEL"] {
+        for needle in [KEY, "KEY-SENTINEL"] {
             assert!(!out.contains(needle), "log leaked {needle}: {out}");
         }
         // Serialising the settings never carries the key (it is not a field).
         assert!(!serde_json::to_string(&g).unwrap().contains("sk-"));
     }
 
-    fn test_state_with_path() -> (AppState, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("bsmcp-s48-{}.db", uuid::Uuid::new_v4()));
-        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
-            &path,
-            "test-encryption-key-thirty-two-chars-long",
-        ));
-        let mut s = new_state(Mode::Off);
-        s.db = db;
-        (s, path)
-    }
-
     #[tokio::test]
-    async fn key_write_failure_reports_partial_save() {
-        let (s, path) = test_state_with_path();
+    async fn key_write_failure_rolls_back_all_settings() {
+        let (s, path) = state_with(vec!["https://mcp.example.com".into()], false);
         s.db.get_global_settings().await.unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
@@ -821,29 +823,27 @@ mod tests {
                 [],
             )
             .unwrap();
-        let r = save(&s, session(&s, "admin", false).await, GOOD).await;
+        let r = save(&s, session(&s).await, GOOD).await;
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let b = body(r).await;
-        assert!(
-            b.contains("Settings saved") && b.contains("NOT saved"),
-            "{b}"
-        );
+        assert!(b.contains("Settings not saved"), "{b}");
         assert!(!b.contains(KEY));
         assert_eq!(
             s.db.get_global_settings().await.unwrap().embed.batch_size,
-            Some(8)
+            None,
+            "the transaction must roll back the other fields too"
         );
         std::fs::remove_file(&path).ok();
     }
 
     #[tokio::test]
     async fn changing_api_host_drops_stored_key_unless_replaced() {
-        let s = new_state(Mode::Off);
-        save(&s, session(&s, "admin", false).await, GOOD).await;
+        let s = new_state();
+        save(&s, session(&s).await, GOOD).await;
         // Same host (path/case differ): key kept.
         save(
             &s,
-            session(&s, "admin", false).await,
+            session(&s).await,
             "embed_api_url=https%3A%2F%2FAPI.example.com%2Fv2",
         )
         .await;
@@ -851,21 +851,21 @@ mod tests {
         // New host, no new key: key removed.
         save(
             &s,
-            session(&s, "admin", false).await,
+            session(&s).await,
             "embed_api_url=https%3A%2F%2Fother.example.com",
         )
         .await;
         assert!(s.db.get_embed_api_key().await.unwrap().is_none());
         // New host with a new key in the same save: key stored.
-        save(&s, session(&s, "admin", false).await, GOOD).await;
+        save(&s, session(&s).await, GOOD).await;
         let f = "embed_api_url=https%3A%2F%2Fthird.example.com&embed_api_key=sk-new-key";
-        save(&s, session(&s, "admin", false).await, f).await;
+        save(&s, session(&s).await, f).await;
         assert_eq!(
             s.db.get_embed_api_key().await.unwrap().as_deref(),
             Some("sk-new-key")
         );
         // Clearing the URL (provider default host) also drops the key.
-        save(&s, session(&s, "admin", false).await, "embed_api_url=").await;
+        save(&s, session(&s).await, "embed_api_url=").await;
         assert!(s.db.get_embed_api_key().await.unwrap().is_none());
     }
 
@@ -882,5 +882,232 @@ mod tests {
         assert_eq!(e, cur);
         let (e, _) = apply_embed_form(&cur, &f("embed_delay_ms=&embed_api_url=")).unwrap();
         assert_eq!((e.batch_size, e.delay_ms, e.api_url), (Some(4), None, None));
+    }
+
+    // --- BookStack indexing token (write-only pair) ---
+
+    fn tok(id: &str, secret: &str) -> String {
+        format!("index_token_id={id}&index_token_secret={secret}")
+    }
+
+    #[tokio::test]
+    async fn index_token_round_trip_rotate_and_remove() {
+        let s = new_state();
+        let r = save(&s, session(&s).await, &tok("tid-1", "tsecret-1")).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let got = s.db.get_index_credentials().await.unwrap();
+        assert_eq!(got, Some(("tid-1".into(), "tsecret-1".into())));
+        // Absent fields keep the pair; a new pair rotates it; clear removes it.
+        save(&s, session(&s).await, "embed_batch_size=3").await;
+        assert!(s.db.get_index_credentials().await.unwrap().is_some());
+        save(&s, session(&s).await, &tok("tid-2", "tsecret-2")).await;
+        assert_eq!(
+            s.db.get_index_credentials().await.unwrap(),
+            Some(("tid-2".into(), "tsecret-2".into()))
+        );
+        save(&s, session(&s).await, "index_token_clear=1").await;
+        assert!(s.db.get_index_credentials().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn index_token_pair_must_be_complete_and_valid() {
+        let s = new_state();
+        for bad in [
+            "index_token_id=only-id",
+            "index_token_secret=only-secret",
+            "index_token_id=a%20b&index_token_secret=c",
+        ] {
+            let r = save(&s, session(&s).await, bad).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let b = body(r).await;
+            assert!(!b.contains("only-secret") && !b.contains("only-id"), "{b}");
+        }
+        assert!(s.db.get_index_credentials().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn index_token_needs_admin_origin_and_recent_otp() {
+        let s = new_state();
+        let f = tok("tid-1", "tsecret-1");
+        let r = save(&s, post_headers(None), &f).await;
+        assert_eq!(r.headers()[header::LOCATION], LOGIN_PATH);
+        let mut h = session(&s).await;
+        h.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+        assert_eq!(save(&s, h, &f).await.status(), StatusCode::FORBIDDEN);
+        let (cookie, secret) = login(&s).await;
+        make_stale(&s, &cookie).await;
+        let r = save(&s, post_headers(Some(&cookie)), &f).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(s.db.get_index_credentials().await.unwrap().is_none());
+        let with_otp = format!("{f}&otp={}", code(&secret, 1));
+        let r = save(&s, post_headers(Some(&cookie)), &with_otp).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(s.db.get_index_credentials().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn rerank_form_local_external_validation_and_key_semantics() {
+        let s = new_state();
+        // Absent provider: nothing stored.
+        save(&s, session(&s).await, "embed_batch_size=3").await;
+        assert!(s.db.get_rerank_config().await.unwrap().is_none());
+        // Local needs no key.
+        let r = save(&s, session(&s).await, "rerank_provider=local").await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let c = s.db.get_rerank_config().await.unwrap().unwrap();
+        assert_eq!((c.provider.as_str(), c.api_key.is_some()), ("local", false));
+        // External validation: bad provider, missing key, openai needs model+url, bad URL.
+        for bad in [
+            "rerank_provider=bogus",
+            "rerank_provider=voyage",
+            "rerank_provider=openai&rerank_api_key=k",
+            "rerank_provider=voyage&rerank_api_key=k&rerank_api_url=ftp%3A%2F%2Fx.example",
+        ] {
+            let r = save(&s, session(&s).await, bad).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(
+            s.db.get_rerank_config().await.unwrap().unwrap().provider,
+            "local"
+        );
+        // Voyage with key; a save without key keeps it; a different origin drops it.
+        let v = "rerank_provider=voyage&rerank_api_url=https%3A%2F%2Fa.example.com";
+        let r = save(&s, session(&s).await, &format!("{v}&rerank_api_key=sk-RK")).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let r = save(&s, session(&s).await, &format!("{v}&rerank_model=m2")).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let c = s.db.get_rerank_config().await.unwrap().unwrap();
+        assert_eq!(
+            (c.api_key.as_deref(), c.model.as_deref()),
+            (Some("sk-RK"), Some("m2"))
+        );
+        let other = "rerank_provider=voyage&rerank_api_url=https%3A%2F%2Fb.example.com";
+        let r = save(&s, session(&s).await, other).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST); // key dropped -> incomplete, nothing saved
+        assert_eq!(
+            s.db.get_rerank_config()
+                .await
+                .unwrap()
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some("sk-RK")
+        );
+        let r = save(
+            &s,
+            session(&s).await,
+            &format!("{other}&rerank_api_key=sk-NEW"),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let c = s.db.get_rerank_config().await.unwrap().unwrap();
+        assert_eq!(c.api_key.as_deref(), Some("sk-NEW"));
+        // Switching to local drops the key.
+        save(&s, session(&s).await, "rerank_provider=local").await;
+        assert!(s
+            .db
+            .get_rerank_config()
+            .await
+            .unwrap()
+            .unwrap()
+            .api_key
+            .is_none());
+    }
+
+    #[test]
+    fn rerank_local_model_and_removed_key_messages() {
+        let f = |p: &str, m: &str, clear: bool| SettingsForm {
+            rerank_provider: Some(p.into()),
+            rerank_model: Some(m.into()),
+            rerank_api_key: Some("SENTINEL-k".into()),
+            rerank_api_key_clear: clear.then(|| "1".into()),
+            ..Default::default()
+        };
+        assert!(rerank_change(None, &f("local", "BAAI/bge-reranker-base", false)).is_ok());
+        let e = rerank_change(None, &f("local", "typo/model", false)).unwrap_err();
+        assert!(e.contains("Unknown local reranker model") && !e.contains("SENTINEL"));
+        let e = rerank_change(None, &f("voyage", "", true)).unwrap_err();
+        assert!(e.contains("replacement key") && e.contains("switch the provider"));
+        assert!(!e.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn rerank_origin_change_clears_key_in_rerank_change() {
+        let cur = RerankConfig {
+            provider: "voyage".into(),
+            api_url: Some("https://a.example.com/x".into()),
+            api_key: Some("old".into()),
+            ..Default::default()
+        };
+        let f = |url: &str| SettingsForm {
+            rerank_provider: Some("voyage".into()),
+            rerank_api_url: Some(url.into()),
+            ..Default::default()
+        };
+        // Same origin (path differs): key kept.
+        let c = rerank_change(Some(&cur), &f("https://A.example.com/y"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.api_key.as_deref(), Some("old"));
+        // Different origin: key dropped, so an external provider is rejected.
+        assert!(rerank_change(Some(&cur), &f("https://evil.example.com")).is_err());
+        let mut g = f("https://evil.example.com");
+        g.rerank_api_key = Some("new".into());
+        let c = rerank_change(Some(&cur), &g).unwrap().unwrap();
+        assert_eq!(c.api_key.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn rerank_save_needs_admin_origin_recent_otp_and_never_leaks_key() {
+        let s = new_state();
+        let f = "rerank_provider=voyage&rerank_api_key=SENTINEL-rk";
+        let r = save(&s, post_headers(None), f).await;
+        assert_eq!(r.headers()[header::LOCATION], LOGIN_PATH);
+        let mut h = session(&s).await;
+        h.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+        assert_eq!(save(&s, h, f).await.status(), StatusCode::FORBIDDEN);
+        let (cookie, secret) = login(&s).await;
+        make_stale(&s, &cookie).await;
+        let r = save(&s, post_headers(Some(&cookie)), f).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(s.db.get_rerank_config().await.unwrap().is_none());
+        let with_otp = format!("{f}&otp={}", code(&secret, 1));
+        let r = save(&s, post_headers(Some(&cookie)), &with_otp).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let c = s.db.get_rerank_config().await.unwrap().unwrap();
+        assert!(!format!("{c:?}").contains("SENTINEL"));
+        let section = render_rerank_section(&Ok(Some(c)));
+        crate::admin_ui::test_util::assert_clean(&section);
+        assert!(section.contains("key set") && section.contains("restart"));
+        assert!(!section.contains("SENTINEL"));
+        // Undecryptable stored config renders as unreadable, never as a value.
+        assert!(render_rerank_section(&Err("x".into())).contains("unreadable"));
+    }
+
+    #[tokio::test]
+    async fn index_token_is_never_rendered_or_logged() {
+        let buf = Buf::default();
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let _g = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(buf.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let s = new_state();
+        let r = save(&s, session(&s).await, &tok("SENTINEL-tid", "SENTINEL-tsec")).await;
+        assert!(!body(r).await.contains("SENTINEL"));
+        let section = render_index_token_section(Some(true));
+        crate::admin_ui::test_util::assert_clean(&section);
+        assert!(section.contains("currently set") && !section.contains("SENTINEL"));
+        assert_eq!(section.matches("value=\"").count(), 1); // only the checkbox
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("index_token"), "{out}");
+        assert!(!out.contains("SENTINEL"), "log leaked: {out}");
     }
 }

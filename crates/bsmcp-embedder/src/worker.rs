@@ -39,7 +39,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use bsmcp_common::backend::Backend;
+use bsmcp_common::backend::{Backend, BackendConfig};
+use bsmcp_common::db::DbBackend;
+
+use crate::creds;
 use bsmcp_common::db::{IndexDb, SemanticDb};
 use bsmcp_common::index::*;
 
@@ -134,21 +137,41 @@ fn should_run_full_walk(last_full_walk_at: Option<&str>, stamped_version: Option
     }
 }
 
+/// Where the poll loop gets BookStack credentials from, once per job.
+pub(crate) struct CredSource {
+    pub settings_db: Arc<dyn DbBackend>,
+    pub backend: BackendConfig,
+    pub env: Option<(String, String)>,
+    pub http: reqwest::Client,
+}
+
 pub(crate) struct IndexWorker {
-    bs_client: Arc<dyn Backend>,
+    /// `None` on the poll-loop instance; every job runs on a throwaway
+    /// instance holding the client built from the credentials read just
+    /// before that job was claimed, so rotation never touches a running job.
+    bs_client: Option<Arc<dyn Backend>>,
     index_db: Arc<dyn IndexDb>,
     /// Lets the deletion sweep also drop chunks/embeddings and ACL rows,
     /// like the `page_delete` webhook does. `None` = structure index only.
     semantic_db: Option<Arc<dyn SemanticDb>>,
+    source: Option<Arc<CredSource>>,
 }
 
 impl IndexWorker {
-    pub(crate) fn new(bs_client: Arc<dyn Backend>, index_db: Arc<dyn IndexDb>) -> Self {
+    pub(crate) fn new(index_db: Arc<dyn IndexDb>, source: CredSource) -> Self {
         Self {
-            bs_client,
+            bs_client: None,
             index_db,
             semantic_db: None,
+            source: Some(Arc::new(source)),
         }
+    }
+
+    /// Only job instances (built in `poll_loop`) carry a client.
+    fn client(&self) -> &Arc<dyn Backend> {
+        self.bs_client
+            .as_ref()
+            .expect("job instance always has a client")
     }
 
     pub(crate) fn with_semantic(mut self, db: Arc<dyn SemanticDb>) -> Self {
@@ -374,9 +397,61 @@ impl IndexWorker {
     }
 
     async fn poll_loop(&self) {
+        let source = self
+            .source
+            .clone()
+            .expect("poll-loop instance has a source");
+        // Waiting/unreadable state is logged on change only, not every poll.
+        let mut cred_state = 0u8;
         loop {
-            match self.index_db.claim_next_index_job().await {
-                Ok(Some(job)) => self.handle_job(job).await,
+            // Credentials are read before claiming, so a job is never claimed
+            // without them and nothing is claimed on an unreadable pair.
+            let step = creds::claim_with_creds(
+                source.settings_db.as_ref(),
+                source.env.clone(),
+                |id, secret| {
+                    let source = &source;
+                    async move {
+                        (
+                            source.backend.client(&id, &secret, source.http.clone()),
+                            self.index_db.claim_next_index_job().await,
+                        )
+                    }
+                },
+            )
+            .await;
+            let (client, claimed) = match step {
+                creds::Step::Claimed(x) => {
+                    cred_state = 0;
+                    x
+                }
+                creds::Step::Waiting => {
+                    if cred_state != 1 {
+                        tracing::warn!("indexworker_waiting_for_bookstack_credentials");
+                        cred_state = 1;
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    continue;
+                }
+                creds::Step::Unreadable(e) => {
+                    if cred_state != 2 {
+                        tracing::error!(error = %e, "indexworker_bookstack_credentials_unreadable");
+                        cred_state = 2;
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    continue;
+                }
+            };
+            match claimed {
+                Ok(Some(job)) => {
+                    let runner = IndexWorker {
+                        bs_client: Some(client),
+                        index_db: self.index_db.clone(),
+                        semantic_db: self.semantic_db.clone(),
+                        source: None,
+                    };
+                    runner.handle_job(job).await
+                }
                 Ok(None) => tokio::time::sleep(POLL_INTERVAL).await,
                 Err(e) => {
                     tracing::error!(error = %e, "indexworker_claim_next_index_job_error");
@@ -450,7 +525,7 @@ impl IndexWorker {
     /// results via `semantic_search`'s `shelf_ids` / `book_ids` /
     /// `chapter_ids` / `page_ids` / `scopes` params (issue #80).
     async fn walk_all(&self, job_id: i64) -> Result<(), String> {
-        let shelves: Vec<i64> = match self.bs_client.list_all_shelves().await {
+        let shelves: Vec<i64> = match self.client().list_all_shelves().await {
             Ok(all) => {
                 tracing::info!(shelf_count = all.len(), "indexworker_full_walk_all_shelves");
                 all
@@ -532,7 +607,7 @@ impl IndexWorker {
     /// when its shelf probe finds no owner. Failures are logged per-book and
     /// don't abort the walk — same contract as `walk_shelf`.
     async fn walk_orphan_books(&self, job_id: i64, walked: &HashSet<i64>) -> usize {
-        let all_books = match self.bs_client.list_all_books().await {
+        let all_books = match self.client().list_all_books().await {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(error = %e, "indexworker_full_walk_list_books_failed");
@@ -594,7 +669,7 @@ impl IndexWorker {
         };
 
         let pages = self
-            .bs_client
+            .client()
             .list_pages_updated_since(&last_walk, 250)
             .await?;
         tracing::info!(
@@ -719,7 +794,7 @@ impl IndexWorker {
         // Indexed ids FIRST, visible ids second: a page indexed in between
         // (webhook) is then absent from `indexed` instead of looking deleted.
         let indexed = self.index_db.list_indexed_page_ids().await?;
-        let visible = self.bs_client.list_all_page_ids().await?;
+        let visible = self.client().list_all_page_ids().await?;
         let removed = apply_deletion_sweep(
             &self.index_db,
             self.semantic_db.as_ref(),
@@ -747,7 +822,7 @@ impl IndexWorker {
         job_id: i64,
         walked_books: &mut HashSet<i64>,
     ) -> Result<usize, String> {
-        let shelf = self.bs_client.get_shelf(shelf_id).await?;
+        let shelf = self.client().get_shelf(shelf_id).await?;
         let name = string_field(&shelf, "name");
         let slug = string_field(&shelf, "slug");
         // Issue #119: every shelf is `Unclassified` now — see `classify_shelf`
@@ -800,7 +875,7 @@ impl IndexWorker {
         shelf_kind: ShelfKind,
         job_id: i64,
     ) -> Result<usize, String> {
-        let book = self.bs_client.get_book(book_id).await?;
+        let book = self.client().get_book(book_id).await?;
         let name = string_field(&book, "name");
         let slug = string_field(&book, "slug");
         let book_kind = classify_book(&name, shelf_kind);
@@ -902,7 +977,7 @@ impl IndexWorker {
         identity_ouid: Option<&str>,
         job_id: i64,
     ) -> Result<usize, String> {
-        let chapter = self.bs_client.get_chapter(chapter_id).await?;
+        let chapter = self.client().get_chapter(chapter_id).await?;
         let name = string_field(&chapter, "name");
         let slug = string_field(&chapter, "slug");
         let (chapter_kind, archive_year) = classify_chapter(&name, parent_book_kind);
@@ -967,7 +1042,7 @@ impl IndexWorker {
     /// `book:{id}` reconcile job and fails the page job retryably so the
     /// #54 retry-chain reconciler picks it back up after the parent lands.
     async fn reconcile_page(&self, page_id: i64) -> Result<(), String> {
-        let page = self.bs_client.get_page(page_id).await?;
+        let page = self.client().get_page(page_id).await?;
         let book_id = page
             .get("book_id")
             .and_then(|v| v.as_i64())
@@ -1020,7 +1095,7 @@ impl IndexWorker {
     /// chapter row; descendant pages are reached by the next full/delta walk
     /// or by their own `page:{id}` jobs.
     async fn reconcile_chapter(&self, chapter_id: i64) -> Result<(), String> {
-        let chapter = self.bs_client.get_chapter(chapter_id).await?;
+        let chapter = self.client().get_chapter(chapter_id).await?;
         let book_id = chapter
             .get("book_id")
             .and_then(|v| v.as_i64())
@@ -1070,13 +1145,13 @@ impl IndexWorker {
     /// cascade-on-miss path is rare (only fires when a webhook reaches us
     /// before the initial walk landed the parent).
     async fn reconcile_book(&self, book_id: i64) -> Result<(), String> {
-        let book = self.bs_client.get_book(book_id).await?;
+        let book = self.client().get_book(book_id).await?;
         let candidate_shelves: Vec<i64> =
-            self.bs_client.list_all_shelves().await.unwrap_or_default();
+            self.client().list_all_shelves().await.unwrap_or_default();
         let mut shelf_id: Option<i64> = None;
         let mut probe_errors = 0usize;
         for sid in &candidate_shelves {
-            let shelf = match self.bs_client.get_shelf(*sid).await {
+            let shelf = match self.client().get_shelf(*sid).await {
                 Ok(v) => v,
                 Err(e) => {
                     probe_errors += 1;
@@ -1163,7 +1238,7 @@ impl IndexWorker {
     /// Single-shelf reconcile keyed off shelf id. Top of the cascade
     /// chain — no parent to check. Upserts only the shelf row.
     async fn reconcile_shelf(&self, shelf_id: i64) -> Result<(), String> {
-        let shelf = self.bs_client.get_shelf(shelf_id).await?;
+        let shelf = self.client().get_shelf(shelf_id).await?;
         let shelf_kind = classify_shelf(shelf_id);
         self.index_db
             .upsert_indexed_shelf(&IndexedShelf {
@@ -1191,7 +1266,7 @@ impl IndexWorker {
         parent_chapter_archive_year: Option<i32>,
         identity_ouid: Option<&str>,
     ) -> Result<(), String> {
-        let page = self.bs_client.get_page(page_id).await?;
+        let page = self.client().get_page(page_id).await?;
         self.reconcile_page_inner(
             &page,
             book_id,
@@ -1287,7 +1362,7 @@ impl IndexWorker {
                 && item.get("name").and_then(|v| v.as_str()).map(|n| n.trim()) == Some("Identity")
         })?;
         let manifest_id = manifest.get("id").and_then(|v| v.as_i64())?;
-        let page = self.bs_client.get_page(manifest_id).await.ok()?;
+        let page = self.client().get_page(manifest_id).await.ok()?;
         let md = page.get("markdown").and_then(|v| v.as_str())?;
         extract_ouid_from_frontmatter(md)
     }

@@ -2,6 +2,7 @@ mod admin_2fa;
 mod admin_ui;
 mod auth_guard;
 mod doctor;
+mod local_admin;
 mod login_guard;
 mod mcp;
 mod migrate;
@@ -181,6 +182,13 @@ async fn main() {
         std::process::exit(admin_2fa::run_cli(&args[2..], db).await);
     }
 
+    // `bsmcp-server admin reset`: host-only recovery of the local admin (console, no HTTP).
+    if args.len() >= 2 && args[1] == "admin" {
+        let code =
+            local_admin::run_cli(&args[2..], db, std::io::stdin().lock(), std::io::stdout()).await;
+        std::process::exit(code);
+    }
+
     // Build known_urls from BSMCP_PUBLIC_DOMAIN and BSMCP_INTERNAL_DOMAIN
     let known_urls = {
         let mut urls: Vec<String> = Vec::new();
@@ -301,14 +309,19 @@ async fn main() {
         eprintln!("FATAL: {e}");
         std::process::exit(1);
     }));
-    state.admin_2fa = admin_2fa::Mode::from_env().unwrap_or_else(|e| {
-        tracing::error!(error = %e, "admin_2fa_config_invalid");
+    // Fail closed on a malformed setup code; the value is never echoed.
+    let setup_code = local_admin::SetupCode::from_env().unwrap_or_else(|e| {
+        tracing::error!(error = %e, "admin_setup_code_invalid");
         eprintln!("FATAL: {e}");
         std::process::exit(1);
     });
+    if setup_code.is_some() && !matches!(state.db.admin_account().await, Ok(Some(a)) if a.active) {
+        tracing::warn!("admin_setup_open: BSMCP_ADMIN_SETUP_CODE is set and no admin exists; /admin/setup is reachable");
+    }
+    state.local_admin = Arc::new(local_admin::LocalAdminState::new(setup_code));
     state.spawn_cleanup();
     state.spawn_backup();
-    settings_ui::spawn_settings_cleanup(state.settings_sessions.clone());
+    local_admin::spawn_cleanup(state.local_admin.clone());
     update_check::spawn();
 
     let mut app = Router::new()
@@ -358,7 +371,7 @@ async fn main() {
         tracing::info!(route = "/webhooks/bookstack", "semantic_webhook_active");
         tracing::info!(
             route = "/status",
-            "semantic_status_active (auth-gated — Bearer token or settings cookie)"
+            "semantic_status_active (local admin cookie only)"
         );
         tracing::info!(
             routes = "/jobs/{embed,index}/:id/cancel",
@@ -547,22 +560,7 @@ async fn handle_cancel_embed_job(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let bearer_ok = sse::resolve_credentials(
-        &headers,
-        state.db.as_ref(),
-        &state.known_urls,
-        state.backend.kind,
-    )
-    .await
-    .is_ok();
-    let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if let Some(r) = admin_ui::mutation_gate(
-        bearer_ok,
-        cookie_ok,
-        &headers,
-        &state.known_urls,
-        admin_ui::Features::of(&state),
-    ) {
+    if let Err(r) = local_admin::admin_mutation_gate(&state, &headers).await {
         return r;
     }
     let semantic = match &state.semantic {
@@ -597,22 +595,7 @@ async fn handle_cancel_index_job(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let bearer_ok = sse::resolve_credentials(
-        &headers,
-        state.db.as_ref(),
-        &state.known_urls,
-        state.backend.kind,
-    )
-    .await
-    .is_ok();
-    let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
-    if let Some(r) = admin_ui::mutation_gate(
-        bearer_ok,
-        cookie_ok,
-        &headers,
-        &state.known_urls,
-        admin_ui::Features::of(&state),
-    ) {
+    if let Err(r) = local_admin::admin_mutation_gate(&state, &headers).await {
         return r;
     }
     if let Err(e) = state.index_db.cancel_index_job(id).await {
@@ -634,27 +617,37 @@ fn settings_routes(state: &sse::AppState) -> Router<sse::AppState> {
             get(settings_ui::handle_settings_probe_get)
                 .post(settings_ui::handle_settings_probe_post),
         )
-        // Admin TOTP second factor (issue #45), behind the same IP gate.
-        .route("/settings/2fa", get(admin_2fa::handle_status))
+        // Local admin account: setup (env code -> password -> TOTP) and sign-in.
         .route(
-            "/settings/2fa/start",
-            axum::routing::post(admin_2fa::handle_start),
+            "/admin/setup",
+            get(local_admin::handle_setup_get).post(local_admin::handle_setup_post),
         )
-        .route("/2fa/verify", axum::routing::post(admin_2fa::handle_verify))
+        .route("/admin/setup/qr", get(local_admin::handle_setup_qr))
         .route(
-            "/2fa/enrol",
-            axum::routing::post(admin_2fa::handle_enrol_confirm),
+            "/admin/setup/confirm",
+            axum::routing::post(local_admin::handle_setup_confirm),
         )
-        .route("/2fa/qr", get(admin_2fa::handle_qr))
+        .route(
+            "/admin/login",
+            get(local_admin::handle_login_get).post(local_admin::handle_login_post),
+        )
+        .route(
+            "/admin/recover",
+            get(local_admin::handle_recover_get).post(local_admin::handle_recover_post),
+        )
+        .route(
+            "/admin/login/otp",
+            axum::routing::post(local_admin::handle_otp_post),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             settings_ip_gate,
         ))
 }
 
-/// `/status`, `/status/checks` and the job cancel routes, behind the
-/// settings-cookie gate. Each handler adds its own auth, and the POSTs add
-/// the Origin check (`admin_ui::mutation_gate` / `handle_checks`).
+/// `/status`, `/stats`, `/webhooks`, `/status/checks` and the job cancel routes,
+/// behind the settings-cookie gate. Each handler calls `local_admin::admin_gate`
+/// (the POSTs `admin_mutation_gate`, which adds the Origin check).
 fn status_routes(state: &sse::AppState) -> Router<sse::AppState> {
     Router::new()
         .route("/status", get(handle_status))
@@ -703,10 +696,9 @@ async fn settings_ip_gate(
     }
 }
 
-/// Settings cookie counts only when the settings UI is enabled and the
+/// The admin cookie counts only when the settings UI is enabled and the
 /// client IP passes the `/settings` allowlist; otherwise the cookie is
-/// dropped so only Bearer auth remains. Layered on the `/status` + `/jobs`
-/// routes.
+/// dropped and `admin_gate` denies. Layered on the `/status` + `/jobs` routes.
 async fn settings_cookie_gate(
     State(state): State<sse::AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -724,37 +716,15 @@ async fn handle_status(
     State(state): State<sse::AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Auth-gate: accept either a Bearer token (programmatic) or a valid
-    // settings session cookie (browser). Reject otherwise so the embedding
-    // status page isn't world-readable.
-    let bearer_ok = sse::resolve_credentials(
-        &headers,
-        state.db.as_ref(),
-        &state.known_urls,
-        state.backend.kind,
-    )
-    .await
-    .is_ok();
-    let cookie_ok = settings_ui::has_valid_session(&headers, &state.settings_sessions).await;
+    // Local admin cookie only: a Bearer token never opens the status page.
+    if let Err(r) = local_admin::admin_gate(&state, &headers).await {
+        return r;
+    }
     let feat = admin_ui::Features::of(&state);
     let notice = |status: StatusCode, title: &str, body: &str| {
         let html = admin_ui::page(Some("/status"), feat, title, "", body);
         admin_ui::respond(status, html)
     };
-    if !bearer_ok && !cookie_ok {
-        return notice(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            &format!(
-                "<h1>Unauthorized</h1><p>The status page requires authentication. Send a Bearer token{}.</p>",
-                if state.net.settings_enabled() {
-                    r#" or sign in via <a href="/settings">/settings</a> first"#
-                } else {
-                    ""
-                }
-            ),
-        );
-    }
 
     let semantic = match &state.semantic {
         Some(s) => s,
@@ -809,7 +779,7 @@ async fn handle_status(
         "idle".to_string()
     };
 
-    let system_section = status_system::render(&state, &headers).await;
+    let system_section = status_system::render(&state).await;
     let body = status_ui::render_body(
         total_pages,
         total_chunks,
@@ -994,29 +964,9 @@ mod gate_tests {
     async fn serve_admin(net: login_guard::NetConfig) -> (String, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let db = Arc::new(bsmcp_db_sqlite::SqliteDb::open(
-            &std::env::temp_dir().join(format!("bsmcp-admin-{}.db", uuid::Uuid::new_v4())),
-            "test-encryption-key-thirty-two-chars-long",
-        ));
-        let mut state = sse::AppState::new(
-            BackendConfig::new(
-                bsmcp_common::backend::BackendKind::BookStack,
-                "http://127.0.0.1:1",
-                None,
-            ),
-            db.clone(),
-            db,
-            vec![base.clone()],
-            None,
-            PathBuf::new(),
-            None,
-            Arc::new(TimezoneConfig::from_env()),
-            5,
-        );
+        let (mut state, _) = local_admin::testkit::state_with(vec![base.clone()], false);
         state.net = Arc::new(net);
-        let sid =
-            settings_ui::issue_settings_session(&state.settings_sessions, "id", "secret", false)
-                .await;
+        let (cookie, _) = local_admin::testkit::login(&state).await;
         let app = settings_routes(&state)
             .merge(status_routes(&state))
             .with_state(state);
@@ -1028,7 +978,7 @@ mod gate_tests {
             .await
             .unwrap()
         });
-        (base, format!("{}={sid}", settings_ui::SETTINGS_COOKIE_NAME))
+        (base, cookie)
     }
 
     struct Reply {
@@ -1148,15 +1098,15 @@ mod gate_tests {
         assert_eq!(r.status, 401);
         assert_admin_headers(&r);
         assert!(!r.body.contains("/settings"), "{}", r.body);
-        assert!(r.body.contains("Bearer"));
+        assert!(!r.body.contains("Bearer"));
     }
 
     #[tokio::test]
-    async fn status_401_links_settings_only_when_enabled() {
+    async fn status_401_links_the_admin_login_only_when_enabled() {
         let (base, _) = serve_admin(login_guard::NetConfig::default()).await;
         let r = send(reqwest::Method::GET, &base, "/status", None, None).await;
         assert_eq!(r.status, 401);
-        assert!(r.body.contains(r#"href="/settings""#));
+        assert!(r.body.contains(r#"href="/admin/login""#) && !r.body.contains("Bearer"));
     }
 
     #[tokio::test]
@@ -1165,7 +1115,7 @@ mod gate_tests {
         let r = send(reqwest::Method::GET, &base, "/stats", None, None).await;
         assert_eq!(r.status, 401);
         assert_admin_headers(&r);
-        // Valid session, but the backend cannot confirm admin: refused, no stats leaked.
+        // Valid admin session but semantic search is off: refused, no stats leaked.
         let r = send(reqwest::Method::GET, &base, "/stats", Some(&cookie), None).await;
         assert_eq!(r.status, 403);
         assert_admin_headers(&r);

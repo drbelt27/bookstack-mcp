@@ -1,3 +1,4 @@
+mod creds;
 mod embed;
 mod pipeline;
 mod ready;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 use bsmcp_common::backend::BackendConfig;
 use bsmcp_common::config::DbBackendType;
 use bsmcp_common::db::{DbBackend, IndexDb, SemanticDb};
+use bsmcp_common::settings::RerankConfig;
 
 use embed::Embedder;
 use rerank::Reranker;
@@ -357,13 +359,8 @@ fn spawn_embed_job_reconciler(db: Arc<dyn SemanticDb>) {
 ///
 /// Single-token deployments don't have to duplicate credentials.
 async fn run_worker(
-    // Kept on the signature so the role dispatcher in `main` can hand the
-    // same DbBackend to either run_embedder or run_worker without forking
-    // the wiring. The worker stopped reading globals after #122 dropped the
-    // `GlobalSettings::indexed_shelves` field — the indexer walks every
-    // visible shelf unconditionally now, so there's nothing in
-    // global_settings the worker cares about.
-    _db: Arc<dyn DbBackend>,
+    // Read before every job for the dashboard-stored BookStack token.
+    settings_db: Arc<dyn DbBackend>,
     index_db: Arc<dyn IndexDb>,
     semantic_db: Arc<dyn SemanticDb>,
 ) {
@@ -371,22 +368,18 @@ async fn run_worker(
     // `BSMCP_BACKEND=libstack` + `BSMCP_LIBSTACK_URL`.
     let backend = BackendConfig::from_env().unwrap_or_else(|e| panic!("{e}"));
 
-    // BookStack admin token — try BSMCP_INDEX_TOKEN_* first, fall back to
-    // BSMCP_EMBED_TOKEN_*. The two-token-name pattern matches what the
-    // standalone bsmcp-worker binary used so existing deployments work
-    // without renaming.
-    let token_id = env::var("BSMCP_INDEX_TOKEN_ID")
-        .or_else(|_| env::var("BSMCP_EMBED_TOKEN_ID"))
-        .expect(
-            "BSMCP_INDEX_TOKEN_ID (or BSMCP_EMBED_TOKEN_ID) is required (role=worker) — admin BookStack API token id",
-        );
-    let token_secret = env::var("BSMCP_INDEX_TOKEN_SECRET")
-        .or_else(|_| env::var("BSMCP_EMBED_TOKEN_SECRET"))
-        .expect(
-            "BSMCP_INDEX_TOKEN_SECRET (or BSMCP_EMBED_TOKEN_SECRET) is required (role=worker) — admin BookStack API token secret",
-        );
-
-    let bs_client = backend.client(&token_id, &token_secret, reqwest::Client::new());
+    // BookStack admin token: dashboard-stored pair first, then
+    // BSMCP_INDEX_TOKEN_* / BSMCP_EMBED_TOKEN_* (the standalone bsmcp-worker
+    // naming). Absent => the worker waits; it never panics on missing creds.
+    let source = worker::CredSource {
+        settings_db,
+        backend,
+        env: creds::env_pair(
+            &["BSMCP_INDEX_TOKEN_ID", "BSMCP_EMBED_TOKEN_ID"],
+            &["BSMCP_INDEX_TOKEN_SECRET", "BSMCP_EMBED_TOKEN_SECRET"],
+        ),
+        http: reqwest::Client::new(),
+    };
 
     let delta_interval: u64 = env::var("BSMCP_INDEX_DELTA_INTERVAL_SECONDS")
         .ok()
@@ -394,7 +387,7 @@ async fn run_worker(
         .unwrap_or(300);
     tracing::info!(delta_interval_s = delta_interval, "worker_delta_interval");
 
-    let worker = worker::IndexWorker::new(bs_client, index_db).with_semantic(semantic_db.clone());
+    let worker = worker::IndexWorker::new(index_db, source).with_semantic(semantic_db.clone());
     let handle = worker.spawn(delta_interval, Some(semantic_db));
 
     // Block on the worker indefinitely. Crashes inside the spawned task
@@ -498,6 +491,7 @@ async fn run_embedder(
     tracing::info!(addr = %addr, "embedder_http_listening");
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
 
+    let rerank_cfg = choose_rerank_config(settings_db.get_rerank_config().await, env_rerank_config);
     let load_state = state.clone();
     tokio::spawn(async move {
         let cfg = ready::RetryCfg::from_env();
@@ -505,7 +499,7 @@ async fn run_embedder(
             let (embedder, model_name, dims) = load_embedder(&provider).await?;
             tracing::info!(provider = %provider, model = %model_name, dims, "embedder_ready");
             // Optional reranker; None when BSMCP_RERANK_PROVIDER is unset, "none", or empty.
-            let reranker = init_reranker().await;
+            let reranker = init_reranker(rerank_cfg.clone()).await;
             Ok(Loaded {
                 embedder,
                 model_name,
@@ -869,22 +863,52 @@ async fn handle_rerank(
     }
 }
 
-/// Build a `Reranker` from `BSMCP_RERANK_*` env vars. Returns `None` when
-/// the provider is unset, "none", or empty — `/rerank` then returns 503.
-async fn init_reranker() -> Option<Arc<dyn Reranker>> {
-    let provider = env::var("BSMCP_RERANK_PROVIDER")
-        .unwrap_or_default()
-        .to_lowercase();
-    if provider.is_empty() || provider == "none" {
+/// Reranker config from `BSMCP_RERANK_*`; None when unset/empty (disabled).
+fn env_rerank_config() -> Option<RerankConfig> {
+    let get = |k: &str| env::var(k).ok().filter(|s| !s.is_empty());
+    Some(RerankConfig {
+        provider: get("BSMCP_RERANK_PROVIDER")?.to_lowercase(),
+        model: get("BSMCP_RERANK_MODEL"),
+        api_url: get("BSMCP_RERANK_API_URL"),
+        api_key: get("BSMCP_RERANK_API_KEY"),
+    })
+}
+
+/// Dashboard (DB) config wins over env. A DB read/decrypt error fails closed:
+/// reranking is disabled, env is NOT consulted (it could pair a stale key with
+/// a different provider). Read once at startup; no hot swap.
+fn choose_rerank_config(
+    db: Result<Option<RerankConfig>, String>,
+    env_cfg: impl FnOnce() -> Option<RerankConfig>,
+) -> Option<RerankConfig> {
+    match db {
+        Ok(Some(c)) => Some(c),
+        Ok(None) => env_cfg(),
+        Err(e) => {
+            tracing::error!(error = %e, "rerank_config_unreadable_reranker_disabled");
+            None
+        }
+    }
+}
+
+/// Build a `Reranker` from the chosen config. Returns `None` when the provider
+/// is unset, "none", or incomplete — `/rerank` then returns 503.
+async fn init_reranker(cfg: Option<RerankConfig>) -> Option<Arc<dyn Reranker>> {
+    let Some(cfg) = cfg.filter(|c| c.provider != "none") else {
         tracing::info!("reranker_disabled");
         return None;
-    }
+    };
+    let missing = |what: &str| {
+        tracing::error!(provider = %cfg.provider, missing = what, "reranker_missing_required_config");
+    };
 
-    match provider.as_str() {
+    match cfg.provider.as_str() {
         "local" => {
             let model_path = env::var("BSMCP_MODEL_PATH").unwrap_or_else(|_| "/data/models".into());
-            let model_name = env::var("BSMCP_RERANK_MODEL")
-                .unwrap_or_else(|_| DEFAULT_LOCAL_RERANK_MODEL.into());
+            let model_name = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_LOCAL_RERANK_MODEL.into());
             tracing::info!(
                 provider = "local",
                 model = %model_name,
@@ -907,22 +931,17 @@ async fn init_reranker() -> Option<Arc<dyn Reranker>> {
             }
         }
         "voyage" => {
-            let api_key = match env::var("BSMCP_RERANK_API_KEY") {
-                Ok(k) if !k.is_empty() => k,
-                _ => {
-                    tracing::error!(
-                        provider = "voyage",
-                        env = "BSMCP_RERANK_API_KEY",
-                        "reranker_missing_required_env"
-                    );
-                    return None;
-                }
+            let Some(api_key) = cfg.api_key.as_deref() else {
+                missing("api_key");
+                return None;
             };
-            let model = env::var("BSMCP_RERANK_MODEL")
-                .unwrap_or_else(|_| DEFAULT_VOYAGE_RERANK_MODEL.into());
-            let base_url = env::var("BSMCP_RERANK_API_URL")
-                .ok()
-                .filter(|s| !s.is_empty())
+            let model = cfg
+                .model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_VOYAGE_RERANK_MODEL.into());
+            let base_url = cfg
+                .api_url
+                .clone()
                 .unwrap_or_else(|| "https://api.voyageai.com".into());
             tracing::info!(
                 provider = "voyage",
@@ -931,43 +950,18 @@ async fn init_reranker() -> Option<Arc<dyn Reranker>> {
                 "reranker_configured"
             );
             Some(
-                Arc::new(rerank::VoyageReranker::new(&api_key, &model, &base_url))
+                Arc::new(rerank::VoyageReranker::new(api_key, &model, &base_url))
                     as Arc<dyn Reranker>,
             )
         }
         "openai" => {
-            let api_key = match env::var("BSMCP_RERANK_API_KEY") {
-                Ok(k) if !k.is_empty() => k,
-                _ => {
-                    tracing::error!(
-                        provider = "openai",
-                        env = "BSMCP_RERANK_API_KEY",
-                        "reranker_missing_required_env"
-                    );
-                    return None;
-                }
-            };
-            let model = match env::var("BSMCP_RERANK_MODEL") {
-                Ok(m) if !m.is_empty() => m,
-                _ => {
-                    tracing::error!(
-                        provider = "openai",
-                        env = "BSMCP_RERANK_MODEL",
-                        "reranker_missing_required_env"
-                    );
-                    return None;
-                }
-            };
-            let base_url = match env::var("BSMCP_RERANK_API_URL") {
-                Ok(u) if !u.is_empty() => u,
-                _ => {
-                    tracing::error!(
-                        provider = "openai",
-                        env = "BSMCP_RERANK_API_URL",
-                        "reranker_missing_required_env"
-                    );
-                    return None;
-                }
+            let (Some(api_key), Some(model), Some(base_url)) = (
+                cfg.api_key.as_deref(),
+                cfg.model.as_deref(),
+                cfg.api_url.as_deref(),
+            ) else {
+                missing("api_key, model or api_url");
+                return None;
             };
             tracing::info!(
                 provider = "openai",
@@ -976,7 +970,7 @@ async fn init_reranker() -> Option<Arc<dyn Reranker>> {
                 "reranker_configured"
             );
             Some(
-                Arc::new(rerank::OpenAIReranker::new(&api_key, &model, &base_url))
+                Arc::new(rerank::OpenAIReranker::new(api_key, model, base_url))
                     as Arc<dyn Reranker>,
             )
         }
@@ -1060,18 +1054,13 @@ async fn job_queue_worker(
         .unwrap_or(pipeline::DEFAULT_CONSECUTIVE_ABORT);
 
     let backend = BackendConfig::from_env().unwrap_or_else(|e| panic!("{e}"));
-    let embed_token_id =
-        env::var("BSMCP_EMBED_TOKEN_ID").expect("BSMCP_EMBED_TOKEN_ID is required (role=embedder)");
-    let embed_token_secret = env::var("BSMCP_EMBED_TOKEN_SECRET")
-        .expect("BSMCP_EMBED_TOKEN_SECRET is required (role=embedder)");
-
     let http_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .build()
         .expect("Failed to build HTTP client");
-
-    let client = backend.client(&embed_token_id, &embed_token_secret, http_client);
+    // Waiting/unreadable state is logged on change only, not every poll.
+    let mut cred_state = 0u8;
 
     tracing::info!(
         poll_interval_s = poll_interval,
@@ -1160,7 +1149,46 @@ async fn job_queue_worker(
             }
         }
 
-        match db.claim_next_job(&worker_id).await {
+        // Credentials are resolved before claiming, so a job is never claimed
+        // without them; an in-flight job keeps the client it started with.
+        let step = creds::claim_with_creds(
+            settings_db.as_ref(),
+            creds::env_pair(&["BSMCP_EMBED_TOKEN_ID"], &["BSMCP_EMBED_TOKEN_SECRET"]),
+            |id, secret| {
+                let (backend, http, db, worker_id) = (&backend, &http_client, &db, &worker_id);
+                async move {
+                    (
+                        backend.client(&id, &secret, http.clone()),
+                        db.claim_next_job(worker_id).await,
+                    )
+                }
+            },
+        )
+        .await;
+        let (client, claimed) = match step {
+            creds::Step::Claimed(x) => {
+                cred_state = 0;
+                x
+            }
+            creds::Step::Waiting => {
+                if cred_state != 1 {
+                    tracing::warn!("embedder_waiting_for_bookstack_credentials");
+                    cred_state = 1;
+                }
+                tokio::time::sleep(Duration::from_secs(poll_interval)).await;
+                continue;
+            }
+            creds::Step::Unreadable(e) => {
+                if cred_state != 2 {
+                    tracing::error!(error = %e, "embedder_bookstack_credentials_unreadable");
+                    cred_state = 2;
+                }
+                tokio::time::sleep(Duration::from_secs(poll_interval)).await;
+                continue;
+            }
+        };
+
+        match claimed {
             Ok(Some(job)) => {
                 tracing::info!(job_id = job.id, scope = %job.scope, "embedder_job_claimed");
                 let (delay_ms, batch_size) =
@@ -1371,6 +1399,50 @@ mod tests {
         db.save_global_settings(&g, "h").await.unwrap();
         assert_eq!(effective_job_tuning(&db, 50, 32).await, (50, 32));
         drop(db);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// DB config > env; no DB config -> env; unreadable DB config fails closed
+    /// (None, env never consulted); a saved change is picked up only by a fresh
+    /// startup read, i.e. the running provider is not swapped.
+    #[tokio::test]
+    async fn rerank_config_selection_db_over_env_fail_closed_and_restart_only() {
+        let path = std::env::temp_dir().join(format!("bsmcp-rerank-sel-{}.db", std::process::id()));
+        let db = bsmcp_db_sqlite::SqliteDb::open(&path, "0123456789abcdef0123456789abcdef-one");
+        let envc = || {
+            Some(RerankConfig {
+                provider: "local".into(),
+                ..Default::default()
+            })
+        };
+        // Nothing stored: env.
+        let started = choose_rerank_config(db.get_rerank_config().await, envc);
+        assert_eq!(started.as_ref().unwrap().provider, "local");
+        // Dashboard save: the startup-time choice (provider object) is unchanged...
+        let saved = RerankConfig {
+            provider: "voyage".into(),
+            api_key: Some("k".into()),
+            ..Default::default()
+        };
+        db.save_rerank_config(&saved).await.unwrap();
+        assert_eq!(started.unwrap().provider, "local");
+        // ...and the next startup uses it, ignoring env.
+        let next = choose_rerank_config(db.get_rerank_config().await, envc);
+        assert_eq!(next, Some(saved));
+        // Wrong encryption key: disabled, env not used.
+        let wrong = bsmcp_db_sqlite::SqliteDb::open(&path, "0123456789abcdef0123456789abcdef-two");
+        let r = choose_rerank_config(wrong.get_rerank_config().await, || {
+            panic!("env must not be consulted")
+        });
+        assert!(r.is_none());
+        // Missing provider key with an external provider builds no reranker.
+        let r = init_reranker(Some(RerankConfig {
+            provider: "voyage".into(),
+            ..Default::default()
+        }))
+        .await;
+        assert!(r.is_none());
+        drop((db, wrong));
         std::fs::remove_file(&path).ok();
     }
 }

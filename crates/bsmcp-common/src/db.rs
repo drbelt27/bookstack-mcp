@@ -3,7 +3,7 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::index::*;
-use crate::settings::{AdminTotp, GlobalSettings};
+use crate::settings::{AdminAccount, AdminTotp, GlobalSettings, RerankConfig};
 use crate::types::*;
 
 /// Core database operations (auth tokens, backups, global settings).
@@ -45,6 +45,18 @@ pub trait DbBackend: Send + Sync + 'static {
         set_by_token_hash: &str,
     ) -> Result<(), String>;
 
+    /// Commit all dashboard settings under the same DB lock as host reset.
+    /// Outer Option means change requested; inner None clears a stored secret.
+    /// A stale session epoch rejects the entire write, including secrets.
+    async fn save_admin_settings(
+        &self,
+        epoch: i64,
+        settings: &GlobalSettings,
+        embed_key: Option<Option<&str>>,
+        index_pair: Option<Option<(&str, &str)>>,
+        rerank: Option<&RerankConfig>,
+    ) -> Result<(), String>;
+
     /// Embedding provider API key (issue #48), stored AES-GCM encrypted. Write-only
     /// from the UI: callers outside the embedder only ever test `is_some()`.
     /// `Err` when a stored value cannot be decrypted.
@@ -52,6 +64,26 @@ pub trait DbBackend: Send + Sync + 'static {
 
     /// Set (`Some`) or clear (`None`) the embedding provider API key.
     async fn set_embed_api_key(&self, key: Option<&str>) -> Result<(), String>;
+
+    /// Reranker config incl. AES-GCM encrypted key, write-only from the UI.
+    /// `Ok(None)` = nothing stored (env applies); `Err` = stored but
+    /// unreadable or settings row missing: callers must NOT fall back to env.
+    async fn get_rerank_config(&self) -> Result<Option<RerankConfig>, String>;
+
+    /// Replace config + key together (`api_key: None` clears the key). Errs if
+    /// the settings row is missing.
+    async fn save_rerank_config(&self, config: &RerankConfig) -> Result<(), String>;
+
+    /// BookStack indexing token pair (embedder + worker), AES-GCM encrypted,
+    /// write-only from the UI. `Ok(None)` = nothing stored (env applies);
+    /// `Err` = stored but unreadable: callers must NOT fall back to env.
+    async fn get_index_credentials(&self) -> Result<Option<(String, String)>, String>;
+
+    /// Replace the pair in one statement (never half-written).
+    async fn set_index_credentials(&self, id: &str, secret: &str) -> Result<(), String>;
+
+    /// Remove the stored pair (env fallback applies again).
+    async fn clear_index_credentials(&self) -> Result<(), String>;
 
     // --- Admin TOTP second factor (issue #45), keyed by token-id hash ---
 
@@ -88,6 +120,68 @@ pub trait DbBackend: Send + Sync + 'static {
     /// Offline reset: delete the TOTP state of every admin whose token-id hash
     /// starts with `hash_prefix` (hex, at least 8 chars). Returns rows removed.
     async fn reset_admin_totp(&self, hash_prefix: &str) -> Result<usize, String>;
+
+    // --- Local admin account (admin bootstrap): one row, `pending|active` ---
+
+    /// The single admin row (secret decrypted). `Err` when the stored secret
+    /// cannot be decrypted: callers must fail closed, never treat it as absent.
+    async fn admin_account(&self) -> Result<Option<AdminAccount>, String>;
+
+    /// Create the `pending` row, or replace an *expired* pending one (which
+    /// bumps `auth_epoch`). False, nothing changed, if an active or a live
+    /// pending row exists. `expires_at` is unix seconds and must be in the future.
+    async fn begin_admin_setup(
+        &self,
+        name: &str,
+        password_phc: &str,
+        secret_b32: &str,
+        expires_at: i64,
+    ) -> Result<bool, String>;
+
+    /// Atomically activate the pending row whose `auth_epoch == expected_epoch`
+    /// and which has not expired: records the accepted TOTP step, replaces the
+    /// recovery hashes, bumps the epoch. False = nothing to activate.
+    async fn complete_admin_setup(
+        &self,
+        expected_epoch: i64,
+        totp_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<bool, String>;
+
+    /// Current `auth_epoch` (0 when no account exists).
+    async fn admin_auth_epoch(&self) -> Result<i64, String>;
+
+    /// Replay guard for the local admin's TOTP: stores `step` only when it is
+    /// newer than the last accepted one and the account is active.
+    async fn advance_admin_step(&self, step: i64) -> Result<bool, String>;
+
+    /// Atomically spend one recovery-code hash (it replaces the OTP at login).
+    /// True only for the single caller that removed it.
+    async fn consume_local_admin_recovery_code(&self, code_hash: &str) -> Result<bool, String>;
+
+    /// Host-only reset (CLI). One transaction: bumps `auth_epoch` (live sessions
+    /// die on their next request), empties password + TOTP secret, drops the
+    /// recovery codes, keeps the name, and stores the hash of a one-time reset
+    /// code valid until `expires_at`. UPDATEs only, the row is never deleted.
+    /// Returns the new epoch; Err when there is no activated account (reset is
+    /// not a shortcut for first setup) or `expires_at` is not in the future.
+    async fn reset_local_admin_with_code(
+        &self,
+        code_hash: &str,
+        expires_at: i64,
+    ) -> Result<i64, String>;
+
+    /// Redeem a reset code: atomically marks it used (live, unexpired, matching
+    /// hash) and turns the account into a `pending` one carrying the new password
+    /// hash and TOTP secret until `pending_expires_at`; the normal
+    /// `complete_admin_setup` then activates it. `None` = code wrong/used/expired.
+    async fn redeem_local_admin_reset(
+        &self,
+        code_hash: &str,
+        password_phc: &str,
+        secret_b32: &str,
+        pending_expires_at: i64,
+    ) -> Result<Option<i64>, String>;
 }
 
 /// Semantic search database operations.
