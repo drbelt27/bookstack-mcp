@@ -406,7 +406,7 @@ fn dummy_phc() -> &'static str {
     static D: OnceLock<String> = OnceLock::new();
     D.get_or_init(|| {
         // Random per process: nobody can ever match it.
-        hash_password(&SaltString::generate(&mut OsRng).to_string()).expect("dummy hash")
+        hash_password(SaltString::generate(&mut OsRng).as_ref()).expect("dummy hash")
     })
 }
 
