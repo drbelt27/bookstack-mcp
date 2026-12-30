@@ -69,6 +69,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::backend::{not_available, Backend, BackendKind};
+use crate::bookstack::CoverImage;
 use crate::bookstack::{ContentType, CredentialCheck, ExportFormat, UserIdentity};
 use crate::rate_limit::{self, RateLimiter};
 
@@ -1320,6 +1321,19 @@ impl Backend for LibStackClient {
         let c = self.update_collection(id, data, "book").await?;
         let tree = self.fetch_tree().await?;
         Ok(self.book_row(&c, &tree))
+    }
+
+    async fn save_with_cover(
+        &self,
+        _kind: &str,
+        _id: Option<i64>,
+        _data: &Value,
+        _cover: CoverImage,
+    ) -> Result<Value, String> {
+        Err(not_available(
+            BackendKind::LibStack,
+            "shelf and book cover images",
+        ))
     }
 
     async fn delete_book(&self, id: i64) -> Result<(), String> {

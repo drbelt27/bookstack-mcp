@@ -4,6 +4,10 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-30
+
+- `create_shelf`, `update_shelf`, `create_book` and `update_book` accept an optional `cover` (`url` or `staging_id`) that sets the cover image. BookStack only; LibStack reports it as not available.
+
 ## 0.17.1 — 2026-12-30
 
 - Fix admin forms (`/admin/setup`, login, `/settings`) answering 403 in browsers: the pages sent `Referrer-Policy: no-referrer`, so form posts carried `Origin: null`. It is now `same-origin`.

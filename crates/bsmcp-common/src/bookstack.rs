@@ -305,6 +305,13 @@ impl CredentialCheck {
     }
 }
 
+/// Cover image file for a shelf or book.
+pub struct CoverImage {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
 #[derive(Clone)]
 pub struct BookStackClient {
     client: Client,
@@ -793,6 +800,50 @@ impl BookStackClient {
 
     pub async fn update_shelf(&self, id: i64, data: &Value) -> Result<Value, String> {
         self.put(&format!("shelves/{id}"), data).await
+    }
+
+    /// Create (`id: None`) or update a shelf/book together with its cover
+    /// image. `kind` is `shelves` or `books`. BookStack only takes files as
+    /// multipart, and PHP only parses that on POST, hence `_method=PUT`.
+    pub async fn save_with_cover(
+        &self,
+        kind: &str,
+        id: Option<i64>,
+        data: &Value,
+        cover: CoverImage,
+    ) -> Result<Value, String> {
+        let mut form = reqwest::multipart::Form::new();
+        if id.is_some() {
+            form = form.text("_method", "PUT");
+        }
+        for (key, value) in data.as_object().into_iter().flatten() {
+            form = match value {
+                // Multipart cannot express an empty array.
+                Value::Array(items) if items.is_empty() => {
+                    return Err(format!(
+                        "An empty '{key}' list cannot be sent together with 'cover'; make two separate calls"
+                    ))
+                }
+                Value::Array(items) => items.iter().enumerate().fold(form, |form, (i, item)| {
+                    form.text(format!("{key}[{i}]"), item.to_string())
+                }),
+                Value::String(s) => form.text(key.clone(), s.clone()),
+                other => form.text(key.clone(), other.to_string()),
+            };
+        }
+        let file_part = reqwest::multipart::Part::bytes(cover.bytes)
+            .file_name(cover.filename)
+            .mime_str(&cover.mime_type)
+            .map_err(|e| {
+                tracing::error!(error = %e, "bookstack_multipart_error");
+                "Invalid mime type".to_string()
+            })?;
+        let path = match id {
+            Some(id) => format!("{kind}/{id}"),
+            None => kind.to_string(),
+        };
+        self.post_multipart(&path, form.part("image", file_part))
+            .await
     }
 
     pub async fn delete_shelf(&self, id: i64) -> Result<(), String> {
