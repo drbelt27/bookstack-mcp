@@ -8,11 +8,11 @@ Prerequisites for listing the server. Nothing here is published automatically.
 |---|---|
 | Glama | Release 0.16.0 published November 30, 2026; build and tool discovery passed. |
 | Awesome MCP Servers | [PR #21205](https://github.com/punkpeye/awesome-mcp-servers/pull/21205) open; Glama badge is in the README. |
-| Official MCP Registry | `io.github.drbelt27/bookstack-mcp` version 0.16.0 published. |
+| Official MCP Registry | `io.github.drbelt27/bookstack-mcp` version 0.16.0 published; 0.17.1 (in `server.json`) not published yet. |
 | Docker MCP Catalog | Not submitted; use the published GHCR image directly. |
 
 `server.json` and the `io.modelcontextprotocol.server.name` image label point at
-`ghcr.io/drbelt27/bsmcp-server:0.16.0`. This tag contains `--stdio` and is
+`ghcr.io/drbelt27/bsmcp-server:0.17.1`. This tag contains `--stdio` and is
 already published; update `server.json` to match a future release before
 publishing that version to the Registry.
 

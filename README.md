@@ -23,6 +23,24 @@ Connect your self-hosted [BookStack](https://www.bookstackapp.com/) knowledge ba
 
 ---
 
+## Set up your client
+
+"Local" runs `bsmcp-server --stdio` on your machine with your own BookStack API token. "Remote" connects to a self-hosted server over HTTPS.
+
+| Client | Local | Remote | Instructions |
+|---|---|---|---|
+| Claude Code | yes | yes | [Claude Code](docs/INSTALLATION.md#claude-code-direct-bearer-token) |
+| Claude.ai | - | yes | [Custom connector](docs/INSTALLATION.md#claudeai-custom-connector) |
+| Claude Desktop | yes\* | yes | [Custom connector](docs/INSTALLATION.md#claude-desktop-custom-connector) or [local](docs/INSTALLATION.md#local-stdio-single-user-no-server) |
+| Codex | yes\* | yes\* | [Codex](docs/INSTALLATION.md#codex) |
+| Gemini CLI | yes\* | yes\* | [Gemini CLI](docs/INSTALLATION.md#gemini-cli) |
+| Cursor, VS Code | yes\* | - | [Local configs](docs/INSTALLATION.md#local-stdio-single-user-no-server) |
+| ChatGPT | - | yes\* | [Notes](docs/INSTALLATION.md#local-stdio-single-user-no-server) |
+
+\* Follows the client's documented format; not tested with this server.
+
+To check the connection, ask your assistant: *"List five BookStack books I can read."*
+
 ## Bring your documentation into the AI workflow
 
 Find answers in your existing knowledge base, write and maintain documentation, and work with images and attachments — from an MCP-compatible assistant such as ChatGPT or Claude.
