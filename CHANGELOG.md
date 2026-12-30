@@ -4,6 +4,11 @@ Notable changes to this maintained continuation of BookStack MCP are recorded he
 
 ## Unreleased
 
+## 0.17.1 — 2026-12-30
+
+- Fix admin forms (`/admin/setup`, login, `/settings`) answering 403 in browsers: the pages sent `Referrer-Policy: no-referrer`, so form posts carried `Origin: null`. It is now `same-origin`.
+- Docs: the reverse proxy must preserve the `Host` header (`ProxyPreserveHost On` on Apache), or admin posts are refused.
+
 ## 0.17.0 — 2026-12-14
 
 Admin hardening, dashboard and local admin account (breaking for the dashboard). See [From v0.16.x to v0.17.0](docs/MIGRATION.md#from-v016x-to-v0170).
