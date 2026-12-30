@@ -101,6 +101,10 @@ The staging slot is **consumed on first use** (destructively removed from the st
 
 If the file is already hosted at a public URL the MCP server can reach, you can skip the staging flow entirely and pass the `url` parameter directly to `upload_image` or `upload_attachment`. The server will fetch the file and forward it to BookStack.
 
+### Shelf and book cover images
+
+`create_shelf`, `update_shelf`, `create_book` and `update_book` accept an optional `cover` object, with either `url` or `staging_id` (same flow and limits as above), e.g. `{"book_id": 12, "cover": {"url": "https://example.com/cover.jpg"}}`. BookStack only. `update_shelf` cannot set a cover and an empty `books` list in one call.
+
 ### Currently Claude Code only
 
 **The staging upload flow currently only works from [Claude Code](https://claude.com/claude-code) (the CLI tool).** It does not work from Claude.ai's web custom connectors or Claude Desktop custom connectors.

@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "bsmcp-common"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "bsmcp-db-postgres"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "bsmcp-db-sqlite"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "bsmcp-embedder"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "bsmcp-server"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "argon2",
  "axum",

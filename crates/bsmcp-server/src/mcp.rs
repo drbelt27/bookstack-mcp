@@ -379,7 +379,15 @@ async fn execute_tool(
         "create_shelf" => {
             let name = arg_str(args, "name")?;
             let desc = require_description(args, "shelf")?;
-            let result = client.create_shelf(&name, &desc).await?;
+            let result = match resolve_cover(args, client.as_ref(), staging).await? {
+                Some(cover) => {
+                    let data = json!({ "name": name, "description": desc });
+                    client
+                        .save_with_cover("shelves", None, &data, cover)
+                        .await?
+                }
+                None => client.create_shelf(&name, &desc).await?,
+            };
             Ok(format_shelf_success(
                 "Shelf created successfully.",
                 &result,
@@ -392,7 +400,14 @@ async fn execute_tool(
             if let Some(books) = args.get("books").and_then(|v| v.as_array()) {
                 data["books"] = json!(books.iter().filter_map(|v| v.as_i64()).collect::<Vec<_>>());
             }
-            let result = client.update_shelf(id, &data).await?;
+            let result = match resolve_cover(args, client.as_ref(), staging).await? {
+                Some(cover) => {
+                    client
+                        .save_with_cover("shelves", Some(id), &data, cover)
+                        .await?
+                }
+                None => client.update_shelf(id, &data).await?,
+            };
             Ok(format_shelf_success(
                 "Shelf updated successfully.",
                 &result,
@@ -421,7 +436,16 @@ async fn execute_tool(
             // `shelf_id` is optional on BookStack and required on LibStack
             // (a book is a collection inside a shelf). See `Backend::create_book`.
             let shelf_id = arg_i64_opt(args, "shelf_id");
-            let result = client.create_book(&name, &desc, shelf_id).await?;
+            let result = match resolve_cover(args, client.as_ref(), staging).await? {
+                Some(cover) => {
+                    let mut data = json!({ "name": name, "description": desc });
+                    if let Some(shelf_id) = shelf_id {
+                        data["shelf_id"] = json!(shelf_id);
+                    }
+                    client.save_with_cover("books", None, &data, cover).await?
+                }
+                None => client.create_book(&name, &desc, shelf_id).await?,
+            };
             Ok(format_book_success(
                 "Book created successfully.",
                 &result,
@@ -431,7 +455,14 @@ async fn execute_tool(
         "update_book" => {
             let id = arg_i64_required(args, "book_id")?;
             let data = filter_string_update_fields(args, &["name", "description"]);
-            let result = client.update_book(id, &data).await?;
+            let result = match resolve_cover(args, client.as_ref(), staging).await? {
+                Some(cover) => {
+                    client
+                        .save_with_cover("books", Some(id), &data, cover)
+                        .await?
+                }
+                None => client.update_book(id, &data).await?,
+            };
             Ok(format_book_success(
                 "Book updated successfully.",
                 &result,
@@ -867,25 +898,9 @@ async fn execute_tool(
         "upload_attachment" => {
             let name = arg_str(args, "name")?;
             let uploaded_to = arg_i64_required(args, "uploaded_to")?;
-            let staging_id = args.get("staging_id").and_then(|v| v.as_str());
-            let url = args.get("url").and_then(|v| v.as_str());
-            let (bytes, auto_filename, resolved_mime) = if let Some(sid) = staging_id {
-                let entry = crate::staging::consume_staged(
-                    staging,
-                    sid,
-                    &bsmcp_common::settings::hash_token_id(client.token_id()),
-                )
-                .await
-                .ok_or_else(|| format!("Staging slot '{}' not found or already consumed (slots expire after 5 minutes)", sid))?;
-                (entry.bytes, entry.filename, entry.mime_type)
-            } else if let Some(u) = url {
-                let (b, f) = bookstack::resolve_file_content(None, Some(u))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                (b, f, "application/octet-stream".to_string())
-            } else {
-                return Err("Either staging_id or url is required. Use prepare_upload to stage local files.".to_string());
-            };
+            let (bytes, auto_filename, resolved_mime) =
+                resolve_upload_source(args, client.as_ref(), staging, "application/octet-stream")
+                    .await?;
             let mime_type = arg_str_default(args, "mime_type", &resolved_mime);
             let filename = match args.get("filename").and_then(|v| v.as_str()) {
                 Some(f) if !f.is_empty() => f.to_string(),
@@ -1054,25 +1069,8 @@ async fn execute_tool(
             validate_enum(&image_type, &["gallery", "drawio"], "type")?;
             let uploaded_to = arg_i64_required(args, "uploaded_to")?;
             let embed = arg_bool(args, "embed", false);
-            let staging_id = args.get("staging_id").and_then(|v| v.as_str());
-            let url = args.get("url").and_then(|v| v.as_str());
-            let (bytes, auto_filename, resolved_mime) = if let Some(sid) = staging_id {
-                let entry = crate::staging::consume_staged(
-                    staging,
-                    sid,
-                    &bsmcp_common::settings::hash_token_id(client.token_id()),
-                )
-                .await
-                .ok_or_else(|| format!("Staging slot '{}' not found or already consumed (slots expire after 5 minutes)", sid))?;
-                (entry.bytes, entry.filename, entry.mime_type)
-            } else if let Some(u) = url {
-                let (b, f) = bookstack::resolve_file_content(None, Some(u))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                (b, f, "image/png".to_string())
-            } else {
-                return Err("Either staging_id or url is required. Use prepare_upload to stage local files.".to_string());
-            };
+            let (bytes, auto_filename, resolved_mime) =
+                resolve_upload_source(args, client.as_ref(), staging, "image/png").await?;
             let mime_type = arg_str_default(args, "mime_type", &resolved_mime);
             let filename = match args.get("filename").and_then(|v| v.as_str()) {
                 Some(f) if !f.is_empty() => f.to_string(),
@@ -1741,6 +1739,69 @@ fn markdown_to_html(md: &str) -> String {
 /// Fetch page and return (editor_type, native_content).
 /// For markdown pages: returns ("markdown", markdown_source).
 /// For WYSIWYG pages: returns ("wysiwyg", html_content).
+/// File bytes, filename and MIME type from `staging_id` (prepare_upload) or
+/// `url` in `args`. `url_mime` is the type assumed for a fetched URL.
+async fn resolve_upload_source(
+    args: &Value,
+    client: &dyn Backend,
+    staging: &crate::staging::StagingStore,
+    url_mime: &str,
+) -> Result<(Vec<u8>, String, String), String> {
+    if let Some(sid) = args.get("staging_id").and_then(|v| v.as_str()) {
+        let entry = crate::staging::consume_staged(
+            staging,
+            sid,
+            &bsmcp_common::settings::hash_token_id(client.token_id()),
+        )
+        .await
+        .ok_or_else(|| {
+            format!(
+                "Staging slot '{sid}' not found or already consumed (slots expire after 5 minutes)"
+            )
+        })?;
+        Ok((entry.bytes, entry.filename, entry.mime_type))
+    } else if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
+        let (bytes, filename) = bookstack::resolve_file_content(None, Some(u)).await?;
+        Ok((bytes, filename, url_mime.to_string()))
+    } else {
+        Err(
+            "Either staging_id or url is required. Use prepare_upload to stage local files."
+                .to_string(),
+        )
+    }
+}
+
+/// The optional `cover` argument of the shelf and book create/update tools.
+async fn resolve_cover(
+    args: &Value,
+    client: &dyn Backend,
+    staging: &crate::staging::StagingStore,
+) -> Result<Option<bookstack::CoverImage>, String> {
+    let Some(source) = args.get("cover").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let (bytes, filename, mime_type) =
+        resolve_upload_source(source, client, staging, "image/png").await?;
+    Ok(Some(bookstack::CoverImage {
+        filename,
+        bytes,
+        mime_type,
+    }))
+}
+
+/// Add the `cover` property to a shelf/book tool schema.
+fn with_cover(mut schema: Value) -> Value {
+    schema["properties"]["cover"] = json!({
+        "type": "object",
+        "description": "Optional cover image (JPEG, PNG, GIF or WebP): give `url`, or `staging_id` from prepare_upload. Omit to leave the cover unchanged. BookStack only.",
+        "properties": {
+            "url": { "type": "string" },
+            "staging_id": { "type": "string" }
+        }
+    });
+    schema
+}
+
 async fn get_page_content(client: &dyn Backend, id: i64) -> Result<(String, String), String> {
     let page = client.get_page(id).await?;
     let editor = page.get("editor").and_then(|v| v.as_str()).unwrap_or("");
@@ -2394,8 +2455,8 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
         tool("list_shelves", "List all shelves.", paginated_schema()),
         tool("get_shelf", "Get a shelf by ID, including its books.",
             id_schema("shelf_id")),
-        tool("create_shelf", "Create a shelf with a name and purpose description; returns its ID and URL. This does not assign books: use move_book_to_shelf for an existing book, or update_shelf to set the shelf's book list.", name_desc_schema()),
-        tool("update_shelf", "Update a shelf's name, description, or set which books it contains via the 'books' array (replaces all existing book assignments on this shelf).", json!({
+        tool("create_shelf", "Create a shelf with a name and purpose description; returns its ID and URL. This does not assign books: use move_book_to_shelf for an existing book, or update_shelf to set the shelf's book list. `cover` optionally sets the cover image.", with_cover(name_desc_schema())),
+        tool("update_shelf", "Update a shelf's name, description, or set which books it contains via the 'books' array (replaces all existing book assignments on this shelf), or its cover image via `cover`.", with_cover(json!({
             "type": "object",
             "properties": {
                 "shelf_id": { "type": "integer", "description": "The shelf_id" },
@@ -2404,7 +2465,7 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
                 "books": { "type": "array", "items": { "type": "integer" }, "description": "Array of book IDs to assign to this shelf (replaces current assignments)" }
             },
             "required": ["shelf_id"]
-        })),
+        }))),
         tool("delete_shelf", "Delete a shelf. This does NOT delete the books inside it.",
             id_schema("shelf_id")),
 
@@ -2412,7 +2473,7 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
         tool("list_books", "List all books.", paginated_schema()),
         tool("get_book", "Get a book by ID, including its chapters and pages.",
             id_schema("book_id")),
-        tool("create_book", "Create a new book. `shelf_id` places it on a shelf (optional on BookStack, required on LibStack where a book is a collection inside a shelf).", json!({
+        tool("create_book", "Create a new book. `shelf_id` places it on a shelf (optional on BookStack, required on LibStack where a book is a collection inside a shelf). `cover` optionally sets the cover image.", with_cover(json!({
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "Name" },
@@ -2423,9 +2484,9 @@ pub fn tool_definitions(semantic_enabled: bool, backend: BackendKind) -> Vec<Val
                 "shelf_id": { "type": "integer", "description": "Shelf to place the book on. Optional on BookStack; required on LibStack." }
             },
             "required": ["name", "description"]
-        })),
-        tool("update_book", "Change a book's name or description using its Book ID from list_books or get_book; returns its ID and URL. Supply only the metadata fields to change. Use move_book_to_shelf to change its shelf, or update_page to edit a page's content.",
-            update_schema("book_id", &["name", "description"])),
+        }))),
+        tool("update_book", "Change a book's name, description or cover image using its Book ID from list_books or get_book; returns its ID and URL. Supply only the metadata fields to change. Use move_book_to_shelf to change its shelf, or update_page to edit a page's content.",
+            with_cover(update_schema("book_id", &["name", "description"]))),
         tool("delete_book", "Delete a book and all its chapters/pages.",
             id_schema("book_id")),
 
@@ -2912,6 +2973,140 @@ fn update_schema(id_name: &str, fields: &[&str]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// Answer every request with `{"id":5}` and hand back the raw requests.
+    async fn recording_bookstack() -> (
+        std::sync::Arc<dyn bsmcp_common::backend::Backend>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = head
+                        .to_ascii_lowercase()
+                        .split("content-length:")
+                        .nth(1)
+                        .and_then(|v| v.split_whitespace().next()?.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if n == 0 || body.len() >= len {
+                        break;
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"id\":5}")
+                    .await;
+            }
+        });
+        let client =
+            bsmcp_common::bookstack::BookStackClient::new(&base, "t", "s", reqwest::Client::new());
+        (std::sync::Arc::new(client), rx)
+    }
+
+    #[tokio::test]
+    async fn cover_argument_uploads_multipart_and_is_optional() {
+        use serde_json::json;
+        let (client, mut requests) = recording_bookstack().await;
+        let staging = crate::staging::new_staging_store();
+        let stage = |id: &'static str| {
+            let staging = staging.clone();
+            let owner_hash = bsmcp_common::settings::hash_token_id("t");
+            async move {
+                staging.write().await.insert(
+                    id.to_string(),
+                    crate::staging::StagingEntry {
+                        bytes: b"PNGDATA".to_vec(),
+                        filename: "c.png".to_string(),
+                        mime_type: "image/png".to_string(),
+                        created_at: std::time::Instant::now(),
+                        owner_hash,
+                    },
+                );
+            }
+        };
+        let call = |name: &'static str, args: serde_json::Value| {
+            let client = client.clone();
+            let staging = staging.clone();
+            async move { super::execute_tool(name, &args, &client, None, None, &staging).await }
+        };
+
+        stage("a").await;
+        call(
+            "update_shelf",
+            json!({"shelf_id": 5, "name": "N", "books": [3, 4], "cover": {"staging_id": "a"}}),
+        )
+        .await
+        .unwrap();
+        let req = requests.recv().await.unwrap();
+        assert!(req.starts_with("POST /api/shelves/5 "), "{req}");
+        for part in [
+            "name=\"_method\"\r\n\r\nPUT",
+            "name=\"name\"\r\n\r\nN\r\n",
+            "name=\"books[0]\"\r\n\r\n3",
+            "name=\"books[1]\"\r\n\r\n4",
+            "name=\"image\"; filename=\"c.png\"",
+            "PNGDATA",
+        ] {
+            assert!(req.contains(part), "missing {part:?} in {req}");
+        }
+
+        // Create: a plain multipart POST, then the usual shelf assignment.
+        stage("b").await;
+        call(
+            "create_book",
+            json!({"name": "N", "description": "Books about cover uploads.", "shelf_id": 9, "cover": {"staging_id": "b"}}),
+        )
+        .await
+        .unwrap();
+        let req = requests.recv().await.unwrap();
+        assert!(req.starts_with("POST /api/books "), "{req}");
+        assert!(req.contains("name=\"image\""), "{req}");
+        assert!(
+            !req.contains("_method") && !req.contains("shelf_id"),
+            "{req}"
+        );
+        assert!(requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/shelves/9 "));
+        assert!(requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("PUT /api/shelves/9 "));
+
+        // Without `cover` the request stays a JSON PUT.
+        call("update_book", json!({"book_id": 5, "name": "N"}))
+            .await
+            .unwrap();
+        let req = requests.recv().await.unwrap();
+        assert!(req.starts_with("PUT /api/books/5 "), "{req}");
+        assert!(req.ends_with("{\"name\":\"N\"}"), "{req}");
+
+        // Bad input is refused before anything reaches BookStack.
+        stage("c").await;
+        for args in [
+            json!({"shelf_id": 5, "cover": {}}),
+            json!({"shelf_id": 5, "cover": "https://example.com/c.png"}),
+            json!({"shelf_id": 5, "books": [], "cover": {"staging_id": "c"}}),
+        ] {
+            assert!(call("update_shelf", args).await.is_err());
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
     use super::*;
     use std::collections::HashSet;
 

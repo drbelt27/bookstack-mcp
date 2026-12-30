@@ -24,7 +24,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::bookstack::{BookStackClient, ContentType, CredentialCheck, ExportFormat, UserIdentity};
+use crate::bookstack::{
+    BookStackClient, ContentType, CoverImage, CredentialCheck, ExportFormat, UserIdentity,
+};
 use crate::libstack::LibStackClient;
 
 /// Which content system a client talks to.
@@ -206,6 +208,16 @@ pub trait Backend: Send + Sync + 'static {
         shelf_id: Option<i64>,
     ) -> Result<Value, String>;
     async fn update_book(&self, id: i64, data: &Value) -> Result<Value, String>;
+    /// `create_*` / `update_*` for a shelf or book (`kind`: `shelves` |
+    /// `books`) that also sets the cover image. `id: None` creates; a new
+    /// book may carry `shelf_id` in `data`.
+    async fn save_with_cover(
+        &self,
+        kind: &str,
+        id: Option<i64>,
+        data: &Value,
+        cover: CoverImage,
+    ) -> Result<Value, String>;
     async fn delete_book(&self, id: i64) -> Result<(), String>;
 
     // --- Chapters ---
@@ -386,6 +398,29 @@ pub type DynBackend = Arc<dyn Backend>;
 
 // --- BookStackClient: the first implementation, behaviour unchanged ---
 
+/// Append a freshly created book to a shelf (read the list, write it back).
+async fn add_to_shelf(client: &BookStackClient, shelf_id: i64, book: &Value) -> Result<(), String> {
+    let book_id = book
+        .get("id")
+        .and_then(|v| v.as_i64())
+        .ok_or("create_book: BookStack returned a book without an id")?;
+    let shelf = BookStackClient::get_shelf(client, shelf_id).await?;
+    let mut books: Vec<i64> = shelf
+        .get("books")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("id").and_then(|v| v.as_i64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !books.contains(&book_id) {
+        books.push(book_id);
+    }
+    BookStackClient::update_shelf(client, shelf_id, &serde_json::json!({ "books": books })).await?;
+    Ok(())
+}
+
 #[async_trait]
 impl Backend for BookStackClient {
     fn kind(&self) -> BackendKind {
@@ -456,25 +491,7 @@ impl Backend for BookStackClient {
     ) -> Result<Value, String> {
         let book = BookStackClient::create_book(self, name, description).await?;
         if let Some(shelf_id) = shelf_id {
-            let book_id = book
-                .get("id")
-                .and_then(|v| v.as_i64())
-                .ok_or("create_book: BookStack returned a book without an id")?;
-            let shelf = BookStackClient::get_shelf(self, shelf_id).await?;
-            let mut books: Vec<i64> = shelf
-                .get("books")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|b| b.get("id").and_then(|v| v.as_i64()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !books.contains(&book_id) {
-                books.push(book_id);
-            }
-            BookStackClient::update_shelf(self, shelf_id, &serde_json::json!({ "books": books }))
-                .await?;
+            add_to_shelf(self, shelf_id, &book).await?;
         }
         Ok(book)
     }
@@ -483,6 +500,24 @@ impl Backend for BookStackClient {
     }
     async fn delete_book(&self, id: i64) -> Result<(), String> {
         BookStackClient::delete_book(self, id).await
+    }
+    async fn save_with_cover(
+        &self,
+        kind: &str,
+        id: Option<i64>,
+        data: &Value,
+        cover: CoverImage,
+    ) -> Result<Value, String> {
+        let mut data = data.clone();
+        let shelf_id = data
+            .as_object_mut()
+            .and_then(|o| o.remove("shelf_id"))
+            .and_then(|v| v.as_i64());
+        let saved = BookStackClient::save_with_cover(self, kind, id, &data, cover).await?;
+        if let Some(shelf_id) = shelf_id {
+            add_to_shelf(self, shelf_id, &saved).await?;
+        }
+        Ok(saved)
     }
 
     async fn list_chapters(&self, count: i64, offset: i64) -> Result<Value, String> {
