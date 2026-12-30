@@ -121,6 +121,7 @@ Add to your MCP server configuration:
 {
   "mcpServers": {
     "bookstack": {
+      "type": "http",
       "url": "https://your-host/mcp/sse",
       "headers": {
         "Authorization": "Bearer YOUR_TOKEN_ID:YOUR_TOKEN_SECRET"
@@ -188,6 +189,54 @@ The configs below follow each client's documented format but were **not tested**
 **Docker instead of a binary:** use `"command": "docker"` and `"args": ["run","--rm","-i","-e","BSMCP_BOOKSTACK_URL","-e","BSMCP_BOOKSTACK_TOKEN_ID","-e","BSMCP_BOOKSTACK_TOKEN_SECRET","ghcr.io/drbelt27/bsmcp-server:<version>","--stdio"]` with the same `env`.
 
 **ChatGPT** and other remote-only clients need the self-hosted server over HTTPS (`https://your-host/mcp`, OAuth). Not tested here.
+
+### Codex
+
+Not tested with this server. Local:
+
+```bash
+codex mcp add bookstack --env BSMCP_BOOKSTACK_URL=https://bookstack.example.com --env BSMCP_BOOKSTACK_TOKEN_ID=... --env BSMCP_BOOKSTACK_TOKEN_SECRET=... -- /path/to/bsmcp-server --stdio
+```
+
+Remote (OAuth, a browser login opens):
+
+```bash
+codex mcp add bookstack --url https://your-host/mcp
+codex mcp login bookstack
+```
+
+### Gemini CLI
+
+Not tested with this server. Add one of these entries to `~/.gemini/settings.json`. Local:
+
+```json
+{
+  "mcpServers": {
+    "bookstack": {
+      "command": "/path/to/bsmcp-server",
+      "args": ["--stdio"],
+      "env": {
+        "BSMCP_BOOKSTACK_URL": "https://bookstack.example.com",
+        "BSMCP_BOOKSTACK_TOKEN_ID": "$BSMCP_BOOKSTACK_TOKEN_ID",
+        "BSMCP_BOOKSTACK_TOKEN_SECRET": "$BSMCP_BOOKSTACK_TOKEN_SECRET"
+      }
+    }
+  }
+}
+```
+
+Remote:
+
+```json
+{
+  "mcpServers": {
+    "bookstack": {
+      "httpUrl": "https://your-host/mcp",
+      "headers": { "Authorization": "Bearer YOUR_TOKEN_ID:YOUR_TOKEN_SECRET" }
+    }
+  }
+}
+```
 
 ### Streamable HTTP
 
